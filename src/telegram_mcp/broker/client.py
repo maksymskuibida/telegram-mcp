@@ -1,5 +1,5 @@
-"""BrokerClient: how the MCP server, the hooks and login reach the broker (C1; BR2.2, BR2.4,
-BR2.5).
+"""BrokerClient: how the MCP server, the CLI commands and login reach the broker (C1; BR2.2,
+BR2.4, BR2.5).
 
 A caller never holds the lock. When it cannot connect, it tests the lock: a login means
 ``login_in_progress``; a running broker means wait for its socket; a free lock means start a
@@ -43,8 +43,9 @@ OUTCOME_UNKNOWN = (
 class Timeouts:
     hello: float = 5.0
     answer: float = 5.0
-    check: float = 12.0
     call: float = 75.0
+    write: float = 200.0
+    """A write waits for the person's dialog (at most 120 s), then runs like any call."""
     start: float = 5.0
     status: float = 20.0  # the broker's 15 s Telegram check plus margin
     logout: float = 120.0  # a running send (75 s), the 30 s log-out call, a Keychain prompt
@@ -110,11 +111,14 @@ class BrokerClient:
         client_version: str | None = None,
         spawn: Callable[[], None] = spawn_broker,
         timeouts: Timeouts | None = None,
+        client_limit_ms: int | None = None,
     ) -> None:
         self._paths = paths
         self._client = client
         self.client_name = client_name
         self.client_version = client_version
+        self.client_limit_ms = client_limit_ms
+        """The AI client's limit for one tool call, told to the broker at hello (NFR2)."""
         self._spawn = spawn
         self.timeouts = timeouts or Timeouts()
         self._reader: asyncio.StreamReader | None = None
@@ -127,10 +131,9 @@ class BrokerClient:
 
     async def tool_call(self, tool: str, args: object) -> dict[str, Any]:
         """A ToolResult, never an exception: every failure becomes its error code."""
+        wait = self.timeouts.write if is_write(tool) else self.timeouts.call
         try:
-            result = await self.request(
-                "tool.call", {"tool": tool, "args": args}, self.timeouts.call
-            )
+            result = await self.request("tool.call", {"tool": tool, "args": args}, wait)
         except BrokerUnavailable as error:
             return _failure(error.code, error.message)
         except RequestLost as lost:
@@ -144,14 +147,6 @@ class BrokerClient:
         if not isinstance(result, dict):
             return _failure("telegram_error", "The background process answered nonsense.")
         return result
-
-    async def approval_check(self, tool: str, args: object) -> Any:
-        return await self.request(
-            "approval.check", {"tool": tool, "args": args}, self.timeouts.check
-        )
-
-    async def approval_answer(self, params: dict[str, Any]) -> Any:
-        return await self.request("approval.answer", params, self.timeouts.answer)
 
     async def stop_broker(self) -> Any:
         return await self.request("broker.stop", {}, self.timeouts.answer)
@@ -177,7 +172,11 @@ class BrokerClient:
 
     async def request(self, method: str, params: dict[str, Any], wait_seconds: float) -> Any:
         """Send one request. Raises BrokerUnavailable when nothing was sent, RequestLost when
-        it was sent and no answer came, BrokerRefused on a JSON-RPC error."""
+        it was sent and no answer came, BrokerRefused on a JSON-RPC error.
+
+        A request cancelled while its answer is awaited (the AI client gave up on the tool
+        call) closes the connection: the broker then closes that call's dialog and never runs
+        its write (FR1.6.4). The next request opens a new connection."""
         async with self._busy:
             line = jsonrpc.request_message(next(self._ids), method, params)
             reader, writer = await self._connection()
@@ -185,7 +184,11 @@ class BrokerClient:
                 reader, writer = await self._connection()
                 if not await self._write(writer, line):
                     raise BrokerUnavailable("telegram_error", LOST)
-            return await self._answer(reader, wait_seconds)
+            try:
+                return await self._answer(reader, wait_seconds)
+            except asyncio.CancelledError:
+                self._drop()
+                raise
 
     async def _write(self, writer: asyncio.StreamWriter, line: bytes) -> bool:
         """False when the write itself failed, so the request never reached the broker."""
@@ -256,6 +259,8 @@ class BrokerClient:
             "client_name": self.client_name,
             "client_version": self.client_version,
         }
+        if self.client_limit_ms is not None:
+            hello["client_limit_ms"] = self.client_limit_ms
         self._reader, self._writer = reader, writer
         try:
             writer.write(jsonrpc.request_message(0, "hello", hello))

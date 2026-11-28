@@ -18,7 +18,7 @@ uv sync --locked
 uv run ruff check
 uv run ruff format --check
 uv run mypy --strict src tests scripts
-shellcheck install.sh hooks/run
+shellcheck install.sh
 uv run pytest --cov=telegram_mcp --cov-branch --cov-report=term-missing --cov-fail-under=90
 uv run python scripts/check_constraints.py
 uv run pip-audit -r constraints.txt --disable-pip --no-deps
@@ -32,16 +32,37 @@ Telethon open a connection fails. Tests get their own temporary home folder unde
 in-memory keyring, and, for the processes they start, a file keyring inside that temporary
 home, so no test reads or writes your real Keychain or data folder.
 
-The confirmation logic (`consent.py`), the broker's approval path and the hooks were written
-test-first, and every branch of them is covered.
+The confirmation logic (`consent.py`), the confirmation queue (`confirm/queue.py`) and the
+broker's approval path were written test-first, and every branch of them is covered.
+
+No test ever shows a window. Every write is confirmed in a dialog the broker opens itself: it
+starts the dialog helper, `python -m telegram_mcp.confirm.window`, writes the request to it as
+one JSON line and reads back the button pressed. The tests stand in for that dialog at three
+levels:
+
+- **In-process:** `tests/support/dialogs.py` has a `FakeDialog` that the broker tests hand to
+  the broker in place of the real one; it records what each dialog showed and every waiting
+  count sent to it, and answers as the test scripts it (`allow`, `deny`, `deny_all`, no answer
+  until the broker gives up, an answer the test gives later, no dialog at all, or a dialog that
+  goes away unanswered). With the script used up it answers `deny`.
+- **As a process:** `tests/support/fake_dialog_helper.py` speaks the helper's protocol on
+  standard input and output and answers as `TELEGRAM_MCP_TEST_DIALOG_ANSWER` says. Tests that
+  start the broker as a process point it at that stand-in with
+  `TELEGRAM_MCP_TEST_DIALOG_COMMAND`; the broker accepts that override only in a test run on
+  the fake gateway with a temporary home folder, so a stand-in can never allow a real write.
+- **The panel itself:** the helper's protocol loop is tested with a stand-in window
+  (`tests/test_confirm_window.py`), and the AppKit panel in `confirm/appkit.py` is loaded with
+  stand-ins for `objc`, `AppKit`, `Foundation` and `PyObjCTools` (`tests/test_confirm_appkit.py`)
+  to check its buttons, keys and text. Tests never import the real AppKit.
 
 The install script `install.sh` is tested in `tests/test_install_script.py` as a real process:
-each test puts stub `claude`, `uv`, `uvx` and `uname` programs first on `PATH` (then only
-`/usr/bin:/bin`, for `osascript` and the shell's own tools). The `claude` stub keeps the
+each test puts stub `claude`, `uv`, `uvx`, `git` and `uname` programs first on `PATH` (then
+only `/usr/bin:/bin`, for `osascript` and the shell's own tools). The `claude` stub keeps the
 marketplace and plugin state in a JSON file, applies install, uninstall and marketplace remove
-to it and records every call, and the installed plugin folder holds a stub `hooks/run` that
-records the guard warm-up. No test runs the real `claude`, `uv` or `uvx`. Coverage does not
-measure shell, so every exit path of the script has its own test instead.
+to it and records every call, and the `uvx` stub records the package warm-up (one
+`telegram-mcp --version` run, so `uvx` has the packages cached before the first call). No test
+runs the real `claude`, `uv` or `uvx`. Coverage does not measure shell, so every exit path of
+the script has its own test instead.
 
 ## Dependencies
 
@@ -94,8 +115,8 @@ The session is stored in the macOS Keychain only.
 |---|---|---|
 | `telegram-mcp login` | you, in a terminal | 0 ok, 1 failed with a message, 2 refused (Keychain unavailable, wrong platform) |
 | `telegram-mcp serve` | Claude Code (the plugin's MCP server) | |
-| `telegram-mcp hook approval-pre` / `approval-post` | Claude Code, through `hooks/run` | always prints one JSON answer; `hooks/run` exits 2 when it cannot |
 | `telegram-mcp broker` | the other commands, on demand | |
+| `python -m telegram_mcp.confirm.window` | the broker, once per confirmation dialog | 0 answered or closed by the broker, 2 malformed request, 3 no window can be shown (no desktop session) |
 
 ## Cut a release
 
@@ -128,9 +149,9 @@ Fixed paths and the Keychain service name change only together with a migration 
 
 ## Real-client checks
 
-Some behaviour can only be checked in a real Claude Code client with a real account: the tool
-name prefix, the shape of the question box's answer in the terminal and in the desktop app,
-what Claude Code does when a hook times out, the Keychain prompt under `uvx`, and that only the
-person can answer the question box in every permission mode. They are listed, with what has
-been checked so far, in [real-client-checks.md](real-client-checks.md). Before each release, run
+Some behaviour can only be checked in a real Claude Code client on a real Mac, some with a real
+account: that the confirmation dialog appears in front of other windows within 2 s, its keys
+on a real screen, the tool name prefix, how Claude Code handles a write call that waits for the
+dialog, and the Keychain prompt under `uvx`. They are listed, with what has been checked so
+far, in [real-client-checks.md](real-client-checks.md). Before each release, run
 the manual smoke test there on your own account.

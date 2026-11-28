@@ -1,26 +1,29 @@
 """The ConsentGate: which actions need the person's confirmation, the approvals that carry it,
 and the remembered Denies and timeouts (C2; rules BR3.1 to BR3.9, BR10, BR12, BR13.2,
-BR13.6, BR13.8).
+BR13.6, BR13.8; FR1.5, FR1.6.2 to FR1.6.4, FR2.1).
 
 An approval is prepared by ``check`` (or ``mark_check``) from the fields a tool's describer
-filled, confirmed only by the person's exact pick through ``answer``, and used at most once by
-``consume``. An unanswered question expires 120 s after it was asked; an Allow must be used
-within 60 s of the pick. A Deny or a timeout is remembered for 60 s so that the same call is
-told why instead of asked again, unless the person asked in the chat to try again
-(``ask_again``). Everything lives in memory only, so a restart forgets it."""
+filled. The broker then shows its own dialog and tells the gate what the person did: an Allow
+``confirm``s the approval, which the same call ``consume``s at once; a Deny, a Deny all or a
+dialog left unanswered ``decline``s it; a write dropped from the dialog queue (its caller left
+or ran out of time) is ``withdraw``n. Nothing a socket client sends can confirm an approval.
+
+A Deny, a Deny all or a timeout is remembered for 60 s so that the same call is told why
+instead of asked again, unless the person asked in the chat to try again (``ask_again``). At
+most ten approvals are open at once. Everything lives in memory only, so a restart forgets
+it."""
 
 from __future__ import annotations
 
 import base64
 import hashlib
 import json
-import re
 import secrets
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from enum import StrEnum
-from typing import Any, Literal, NamedTuple
+from typing import Any, Literal
 
 from telegram_mcp.gateway.models import SAVED_MESSAGES, ChatRef
 from telegram_mcp.prompts import (
@@ -35,23 +38,23 @@ from telegram_mcp.prompts import (
 
 __all__ = ["sanitize_chat_name"]
 
-APPROVAL_TTL = timedelta(seconds=120)
-USE_WINDOW = timedelta(seconds=60)
 OUTCOME_MEMORY = timedelta(seconds=60)
 ASK_AGAIN_WINDOW = timedelta(minutes=10)
 ASK_AGAIN_LIMIT = 2
-MAX_OPEN_APPROVALS = 100
+MAX_OPEN_APPROVALS = 10
+"""FR1.6.3: the dialog on screen plus nine waiting."""
 MAX_RECENT_OUTCOMES = 100
-OPTIONS = ("Allow", "Deny")
-ALLOW = "Allow"
-_ID_PATTERN = re.compile(r"^\[tg-([a-z2-7]{10})\] ")
 _ID_LENGTH = 10
 TOO_MANY_MESSAGE = "too many open confirmations; answer or wait for the open ones"
+ALREADY_ASKING_MESSAGE = (
+    "The person is already being asked about this same action; wait for that answer."
+)
 NOT_FOUND_TOOL_MESSAGE = "This version has no tool with that name."
 DECLINED_MESSAGE = (
     "The person declined this action. Do not try it again unless the person asks you to in "
     "the chat; then call it again with ask_again set to true."
 )
+DECLINED_ALL_MESSAGE = "too many open confirmations: the person declined all waiting writes"
 TIMED_OUT_MESSAGE = (
     "The person did not answer in time. Do not try it again unless the person asks you to in "
     "the chat; then call it again with ask_again set to true."
@@ -60,7 +63,19 @@ ASKED_TOO_OFTEN_MESSAGE = (
     "The person has declined this action several times; ask them in the chat before trying "
     "again later."
 )
-OUTCOME_MESSAGES = {"declined": DECLINED_MESSAGE, "timed_out": TIMED_OUT_MESSAGE}
+
+Outcome = Literal["declined", "declined_all", "timed_out"]
+
+OUTCOME_MESSAGES: dict[Outcome, str] = {
+    "declined": DECLINED_MESSAGE,
+    "declined_all": DECLINED_ALL_MESSAGE,
+    "timed_out": TIMED_OUT_MESSAGE,
+}
+OUTCOME_CODES: dict[Outcome, str] = {
+    "declined": "declined",
+    "declined_all": "declined",  # a Deny all is a Deny for every call it covered (FR1.6.2)
+    "timed_out": "timed_out",
+}
 
 
 class ActionKind(StrEnum):
@@ -87,8 +102,9 @@ class ApprovalStatus(StrEnum):
 
 @dataclass
 class PendingApproval:
-    """A prepared question and its decision. The Telegram call runs against ``prompt`` and the
-    send fields copied from it, never against values resolved again (BR3.9)."""
+    """A prepared confirmation and its decision. The Telegram call runs against ``prompt`` and
+    the send fields copied from it, never against values resolved again (BR3.9). ``question``
+    is the full text logged as the prompt entry; the dialog shows the same fields."""
 
     id: str
     tool: str
@@ -98,27 +114,23 @@ class PendingApproval:
     question: str
     option_descriptions: tuple[str, str]
     created_at: datetime
-    expires_at: datetime
     chat_id: int | None = None
     chat_name: str = ""
     chat_type: str = ""
     content: str = ""
     reply_to: int | None = None
     topic_id: int | None = None
-    options: tuple[str, ...] = OPTIONS
     mark_upto: int | None = None
     status: ApprovalStatus = ApprovalStatus.PENDING
     answered_at: datetime | None = None
-    use_by: datetime | None = None
-
-
-Outcome = Literal["declined", "timed_out"]
+    reopened: bool = False
+    """Prepared after an ask_again; withdrawing it gives that reopening back (FR1.6.4)."""
 
 
 @dataclass
 class RecentOutcome:
-    """The remembered Deny or timeout of one digest (BR12.4 to BR12.6). ``outcome`` is None
-    once ``until`` has passed while the ask_again window is still counted."""
+    """The remembered Deny, Deny all or timeout of one digest (BR12.4 to BR12.6). ``outcome``
+    is None once ``until`` has passed while the ask_again window is still counted."""
 
     args_digest: str
     outcome: Outcome | None
@@ -126,6 +138,8 @@ class RecentOutcome:
     until: datetime
     asks_again: int = 0
     asks_again_window_start: datetime | None = None
+    reopen_pending: bool = False
+    """An ask_again cleared the outcome and the next approval for this digest is its dialog."""
 
 
 GateEventKind = Literal["ask_again", "ask_again_refused", "ask_again_unneeded"]
@@ -161,17 +175,6 @@ class Refuse:
 Decision = Allow | Ask | Refuse
 
 
-class AnswerOutcome(StrEnum):
-    CONFIRMED = "confirmed"
-    DECLINED = "declined"
-    UNKNOWN = "unknown"
-
-
-class AnswerResult(NamedTuple):
-    outcome: AnswerOutcome
-    approval: PendingApproval | None
-
-
 class DigestError(ValueError):
     """The arguments cannot be hashed canonically (they hold a float)."""
 
@@ -202,11 +205,15 @@ def _new_id() -> str:
     return base64.b32encode(secrets.token_bytes(10)).decode("ascii").lower()[:_ID_LENGTH]
 
 
+def remembered_refusal(outcome: Outcome) -> Refuse:
+    """What a call is told while its Deny, Deny all or timeout is remembered."""
+    return Refuse(OUTCOME_CODES[outcome], OUTCOME_MESSAGES[outcome])
+
+
 @dataclass
 class _Store:
     approvals: dict[str, PendingApproval] = field(default_factory=dict)
     outcomes: dict[str, RecentOutcome] = field(default_factory=dict)
-    newly_expired: list[tuple[PendingApproval, ApprovalStatus]] = field(default_factory=list)
     events: list[GateEvent] = field(default_factory=list)
 
 
@@ -251,35 +258,34 @@ class ConsentGate:
     # Deciding ----------------------------------------------------------------------------------
 
     def open_count(self) -> int:
-        self._expire_due()
         return sum(1 for a in self._store.approvals.values() if _is_open(a))
 
     def remembered_count(self) -> int:
         return len(self._store.outcomes)
 
     def lookup(self, tool: str, digest: str, *, ask_again: bool = False) -> Decision | None:
-        """What an existing approval or remembered outcome answers for this call, before any
-        question is built: allow a confirmed one, ask a pending one again, refuse a remembered
-        Deny or timeout. None means a new question is needed (W1 step 4)."""
+        """What answers this call before any dialog is built: a read is allowed; the same call
+        already waiting for the person, a remembered Deny or timeout, or a full set of open
+        confirmations refuses. None means a new confirmation is needed (W1 step 4).
+
+        The cap is checked before ``ask_again`` is counted, so a refusal for being full never
+        uses up a reopening and is never remembered (FR1.6.3)."""
         if self.kind_of(tool) is ActionKind.READ and not self._marks(tool):
             return Allow()
         row = self._kind_row(tool)
         if isinstance(row, Refuse):
             return row
-        self._expire_due()
         for approval in self._store.approvals.values():
-            if approval.tool == tool and approval.args_digest == digest:
-                if approval.status is ApprovalStatus.CONFIRMED:
-                    self._note_unneeded(ask_again, tool, digest)
-                    return Allow()
-                if approval.status is ApprovalStatus.PENDING:
-                    self._note_unneeded(ask_again, tool, digest)
-                    return Ask(approval)
+            if approval.tool == tool and approval.args_digest == digest and _is_open(approval):
+                self._note_unneeded(ask_again, tool, digest)
+                return Refuse("telegram_error", ALREADY_ASKING_MESSAGE)
         remembered = self._live_outcome(digest)
+        if not ask_again and remembered is not None and remembered.outcome is not None:
+            return remembered_refusal(remembered.outcome)
+        if self.open_count() >= MAX_OPEN_APPROVALS:
+            return Refuse("telegram_error", TOO_MANY_MESSAGE)
         if ask_again:
             return self._ask_again(tool, digest, remembered)
-        if remembered is not None and remembered.outcome is not None:
-            return Refuse(remembered.outcome, OUTCOME_MESSAGES[remembered.outcome])
         return None
 
     def _marks(self, tool: str) -> bool:
@@ -295,8 +301,8 @@ class ConsentGate:
         ask_again: bool = False,
         mark_upto: int | None = None,
     ) -> Decision:
-        """Allow, ask or refuse; a new question is rendered from ``fields`` only when no
-        approval or remembered outcome answers first (BR3.2, BR11, BR12.4, BR12.5)."""
+        """Allow, ask or refuse; a new approval is prepared from ``fields`` only when nothing
+        answers first (BR3.2, BR11, BR12.4, BR12.5, FR1.6.3)."""
         found = self.lookup(tool, digest, ask_again=ask_again)
         if found is not None:
             return found
@@ -305,8 +311,6 @@ class ConsentGate:
             return row
         if fields.action != row:
             return Refuse("not_allowed", NOT_ALLOWED_MESSAGE)
-        if sum(1 for a in self._store.approvals.values() if _is_open(a)) >= MAX_OPEN_APPROVALS:
-            return Refuse("telegram_error", TOO_MANY_MESSAGE)
         try:
             return Ask(self._prepare(tool, digest, row, fields, mark_upto))
         except PromptError as error:
@@ -321,8 +325,8 @@ class ConsentGate:
         *,
         ask_again: bool = False,
     ) -> Decision:
-        """A mark with nothing unread runs with no question; otherwise one question names the
-        chat and the count, and the approval marks only up to ``newest_id`` (BR13.2, BR13.3)."""
+        """A mark with nothing unread runs with no dialog; otherwise one dialog names the chat
+        and the count, and the approval marks only up to ``newest_id`` (BR13.2, BR13.3)."""
         if not fields.unread:
             return Allow()
         return self.check(tool, digest, fields, ask_again=ask_again, mark_upto=newest_id)
@@ -350,7 +354,6 @@ class ConsentGate:
             question=question,
             option_descriptions=descriptions,
             created_at=now,
-            expires_at=now + APPROVAL_TTL,
             chat_id=chat.id if chat is not None else None,
             chat_name=_chat_name(chat),
             chat_type=chat.type if chat is not None else "",
@@ -359,12 +362,69 @@ class ConsentGate:
             topic_id=fields.topic.topic_id if fields.topic is not None else None,
             mark_upto=mark_upto,
         )
+        remembered = self._store.outcomes.get(digest)
+        if remembered is not None and remembered.reopen_pending:
+            remembered.reopen_pending = False
+            approval.reopened = True
         self._store.approvals[approval_id] = approval
         return approval
 
+    # The person's answer, from the broker's dialog only (FR1.4, FR1.5, FR2.1) -----------------
+
+    def confirm(self, approval_id: str) -> PendingApproval | None:
+        """The person pressed Allow in this approval's dialog. Only a pending approval is
+        confirmed; the same call then uses it at once with ``consume``."""
+        approval = self._pending(approval_id)
+        if approval is None:
+            return None
+        approval.status = ApprovalStatus.CONFIRMED
+        approval.answered_at = self._clock()
+        return approval
+
+    def decline(self, approval_id: str, outcome: Outcome) -> PendingApproval | None:
+        """The person pressed Deny or Deny all, closed the dialog, or left it unanswered. The
+        outcome is remembered for 60 s against the call's digest (FR1.5, FR1.6.2)."""
+        approval = self._pending(approval_id)
+        if approval is None:
+            return None
+        now = self._clock()
+        approval.answered_at = now
+        approval.status = (
+            ApprovalStatus.EXPIRED if outcome == "timed_out" else ApprovalStatus.DECLINED
+        )
+        self._remember(approval, outcome, now)
+        return approval
+
     def withdraw(self, approval_id: str) -> None:
-        """Forget an approval whose question could not be logged; it was never asked (BR15.1)."""
-        self._store.approvals.pop(approval_id, None)
+        """Forget an approval whose dialog was never answered by the person: its prompt could
+        not be logged (BR15.1), its caller left or ran out of time, or the dialog could not be
+        shown (FR1.6.4, FR1.7). Nothing is remembered, and an ask_again that reopened this
+        call is given back, since the person never answered it."""
+        approval = self._store.approvals.pop(approval_id, None)
+        if approval is None or not approval.reopened:
+            return
+        remembered = self._store.outcomes.get(approval.args_digest)
+        if remembered is not None and remembered.asks_again > 0:
+            remembered.asks_again -= 1
+
+    def _pending(self, approval_id: str) -> PendingApproval | None:
+        approval = self._store.approvals.get(approval_id)
+        if approval is None or approval.status is not ApprovalStatus.PENDING:
+            return None
+        return approval
+
+    def consume(self, tool: str, digest: str) -> PendingApproval | None:
+        """Use the one confirmed approval with this tool and digest; it can never be used
+        again (BR3.6, BR12.2). None means the action has no Allow."""
+        for approval in self._store.approvals.values():
+            if (
+                approval.tool == tool
+                and approval.args_digest == digest
+                and approval.status is ApprovalStatus.CONFIRMED
+            ):
+                approval.status = ApprovalStatus.USED
+                return approval
+        return None
 
     # ask_again and remembered outcomes ----------------------------------------------------------
 
@@ -375,8 +435,8 @@ class ConsentGate:
     def _ask_again(
         self, tool: str, digest: str, remembered: RecentOutcome | None
     ) -> Decision | None:
-        """BR12.5: drop a remembered outcome so a new question is asked, at most twice per
-        digest in 10 minutes. It never confirms, extends or reuses an approval."""
+        """BR12.5: drop a remembered outcome so a new dialog is shown, at most twice per digest
+        in 10 minutes. It never confirms, extends or reuses an approval."""
         if remembered is None or remembered.outcome is None:
             approval_id = remembered.approval_id if remembered is not None else None
             self._store.events.append(
@@ -387,6 +447,7 @@ class ConsentGate:
         start = remembered.asks_again_window_start
         if start is None or now - start > ASK_AGAIN_WINDOW:
             remembered.asks_again, remembered.asks_again_window_start = 0, now
+        code = OUTCOME_CODES[remembered.outcome]
         if remembered.asks_again >= ASK_AGAIN_LIMIT:
             self._store.events.append(
                 GateEvent(
@@ -394,20 +455,21 @@ class ConsentGate:
                     tool,
                     digest,
                     approval_id=remembered.approval_id,
-                    code=remembered.outcome,
+                    code=code,
                 )
             )
-            return Refuse(remembered.outcome, ASKED_TOO_OFTEN_MESSAGE)
+            return Refuse(code, ASKED_TOO_OFTEN_MESSAGE)
         remembered.asks_again += 1
         remembered.outcome = None
+        remembered.reopen_pending = True
         self._store.events.append(
             GateEvent("ask_again", tool, digest, approval_id=remembered.approval_id)
         )
         return None
 
     def recent_outcome(self, digest: str) -> RecentOutcome | None:
-        """The remembered Deny or timeout for this digest while it still applies (BR12.4)."""
-        self._expire_due()
+        """The remembered Deny, Deny all or timeout for this digest while it still applies
+        (BR12.4)."""
         remembered = self._live_outcome(digest)
         if remembered is None or remembered.outcome is None:
             return None
@@ -443,71 +505,11 @@ class ConsentGate:
         events, self._store.events = self._store.events, []
         return events
 
-    # Answering and using -------------------------------------------------------------------------
+    # Cleaning up ----------------------------------------------------------------------------
 
-    def answer(
-        self,
-        question: str,
-        options: list[str],
-        pick: str,
-        *,
-        option_descriptions: list[str] | None,
-        multi_select: bool | None,
-        from_hook: bool,
-    ) -> AnswerResult:
-        """Record the person's pick. Only an answer relayed by the hook, for a pending,
-        unexpired approval, with everything the person saw equal to what was prepared (the
-        descriptions stored for its kind included), changes anything; then exactly "Allow"
-        confirms, with 60 s to use it, and every other pick declines (BR3.5, BR12.2, BR12.3)."""
-        unknown = AnswerResult(AnswerOutcome.UNKNOWN, None)
-        match = _ID_PATTERN.match(question) if isinstance(question, str) else None
-        if not from_hook or match is None:
-            return unknown
-        self._expire_due()
-        approval = self._store.approvals.get(match[1])
-        if approval is None or approval.status is not ApprovalStatus.PENDING:
-            return unknown
-        shown_as_prepared = (
-            question == approval.question
-            and list(options) == list(approval.options)
-            and option_descriptions is not None
-            and list(option_descriptions) == list(approval.option_descriptions)
-            and multi_select is False
-        )
-        if not shown_as_prepared:
-            return unknown
-        now = self._clock()
-        approval.answered_at = now
-        if pick == ALLOW:
-            approval.status = ApprovalStatus.CONFIRMED
-            approval.use_by = now + USE_WINDOW
-            return AnswerResult(AnswerOutcome.CONFIRMED, approval)
-        approval.status = ApprovalStatus.DECLINED
-        self._remember(approval, "declined", now)
-        return AnswerResult(AnswerOutcome.DECLINED, approval)
-
-    def consume(self, tool: str, digest: str) -> PendingApproval | None:
-        """Use the one confirmed approval with this tool and digest while its 60 s run; it can
-        never be used again (BR3.6, BR12.2). None means the action needs confirmation."""
-        self._expire_due()
-        for approval in self._store.approvals.values():
-            if (
-                approval.tool == tool
-                and approval.args_digest == digest
-                and approval.status is ApprovalStatus.CONFIRMED
-            ):
-                approval.status = ApprovalStatus.USED
-                return approval
-        return None
-
-    # Expiry --------------------------------------------------------------------------------------
-
-    def sweep(self) -> list[tuple[PendingApproval, ApprovalStatus]]:
-        """Expire what is due, forget finished approvals and outcomes whose windows are over,
-        and return each approval that expired since the last sweep with the status it had: a
-        pending one timed out, a confirmed one was allowed but not used (BR3.7, BR12.6)."""
-        self._expire_due()
-        expired, self._store.newly_expired = self._store.newly_expired, []
+    def sweep(self) -> None:
+        """Forget answered and used approvals, and remembered outcomes whose 60 s and ask_again
+        window are both over (BR12.6). An open approval is kept: its dialog decides."""
         self._store.approvals = {k: a for k, a in self._store.approvals.items() if _is_open(a)}
         now = self._clock()
         for digest in list(self._store.outcomes):
@@ -517,31 +519,15 @@ class ConsentGate:
             start = remembered.asks_again_window_start
             if start is None or now - start > ASK_AGAIN_WINDOW:
                 del self._store.outcomes[digest]
-        return expired
 
     def drop_open(self) -> list[PendingApproval]:
-        """Expire every open approval now (logout): none can be confirmed or used any more.
-        They are returned, and the next ``sweep`` reports each with the status it had."""
+        """Withdraw every open approval now (logout): none can be confirmed or used any more,
+        and none is remembered. They are returned."""
         dropped = [a for a in self._store.approvals.values() if _is_open(a)]
         for approval in dropped:
-            self._store.newly_expired.append((approval, approval.status))
             approval.status = ApprovalStatus.EXPIRED
+            self._store.approvals.pop(approval.id, None)
         return dropped
-
-    def _expire_due(self) -> None:
-        now = self._clock()
-        for approval in self._store.approvals.values():
-            if approval.status is ApprovalStatus.PENDING and now > approval.expires_at:
-                self._store.newly_expired.append((approval, approval.status))
-                approval.status = ApprovalStatus.EXPIRED
-                self._remember(approval, "timed_out", approval.expires_at)
-            elif (
-                approval.status is ApprovalStatus.CONFIRMED
-                and approval.use_by is not None
-                and now > approval.use_by
-            ):
-                self._store.newly_expired.append((approval, approval.status))
-                approval.status = ApprovalStatus.EXPIRED
 
 
 def _chat_name(chat: ChatRef | None) -> str:

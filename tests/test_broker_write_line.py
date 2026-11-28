@@ -1,8 +1,10 @@
 """When a write's approval is used, and that each approval sends at most once.
 
-Written before the write line exists (permission logic, so tests first). A write's approval is
-used when the write enters the write line: every refusal before that keeps it, everything after
-spends it. Nothing in the broker ever sends a write twice."""
+Written before the write line exists (permission logic, so tests first). Every refusal that
+comes before the person is asked (no session, Telegram unreachable, the line full) shows no
+dialog. After the Allow the approval is used as the write enters the write line, and whatever
+happens then spends it: the same call needs a new dialog. Nothing in the broker ever sends a
+write twice. A write's 40 s to start count from the Allow, not from when its call arrived."""
 
 from __future__ import annotations
 
@@ -15,9 +17,11 @@ from typing import Any
 
 import pytest
 
+from support import asking
 from support.brokers import FakeClock, save_fake_session, wait_until
+from support.dialogs import FakeDialog
 from support.rpc import RawClient
-from support.writes import check, confirm, hook, list_chats, send
+from support.writes import SEND, confirm, list_chats, send, send_args
 from telegram_mcp.broker.scheduler import (
     DropReason,
     LineFull,
@@ -60,6 +64,7 @@ async def start_broker(
         return broker
 
     yield start
+    await asking.forget_all()
     for broker in started:
         await broker.stop()
 
@@ -80,30 +85,34 @@ async def drop_the_telegram_link(paths: FixedPaths, fake: FakeGateway) -> None:
     await reader.close()
 
 
-# Refusals before the line keep the approval ------------------------------------------------
+# Refusals before the dialog ask nothing ----------------------------------------------------
 
 
-async def test_a_write_refused_for_no_session_keeps_its_approval(
-    start_broker: Callable[..., Any], paths: FixedPaths, fake_gateway: FakeGateway
+async def test_a_write_refused_for_no_session_shows_no_dialog(
+    start_broker: Callable[..., Any],
+    paths: FixedPaths,
+    fake_gateway: FakeGateway,
+    dialog: FakeDialog,
 ) -> None:
     await start_broker()
-    await confirm(paths, "kept 1")
     server = await RawClient.connect(paths)
     fake_gateway.authorized = False
     assert (await send(server, "kept 1"))["error"]["code"] == "no_session"
+    assert dialog.opened == []
     fake_gateway.authorized = True
+    dialog.then("allow")
     assert (await send(server, "kept 1"))["ok"] is True
     assert send_attempts(fake_gateway) == 1
 
 
-async def test_a_write_refused_while_telegram_cannot_be_reached_keeps_its_approval(
+async def test_a_write_refused_while_telegram_cannot_be_reached_shows_no_dialog(
     start_broker: Callable[..., Any],
     paths: FixedPaths,
     fake_gateway: FakeGateway,
     clock: FakeClock,
+    dialog: FakeDialog,
 ) -> None:
     await start_broker()
-    await confirm(paths, "kept 2")
     await drop_the_telegram_link(paths, fake_gateway)
     fake_gateway.script("connect", error=GatewayTimeout())
     server = await RawClient.connect(paths)
@@ -111,32 +120,32 @@ async def test_a_write_refused_while_telegram_cannot_be_reached_keeps_its_approv
     assert refused["error"]["code"] == "telegram_error"
     assert refused["error"]["retry_after"] == 1
     assert send_attempts(fake_gateway) == 0
+    assert dialog.opened == []
     clock.advance(1)
+    dialog.then("allow")
     assert (await send(server, "kept 2"))["ok"] is True
     assert send_attempts(fake_gateway) == 1
 
 
-async def test_a_write_refused_because_the_line_is_full_keeps_its_approval(
-    start_broker: Callable[..., Any], paths: FixedPaths, fake_gateway: FakeGateway
+async def test_a_write_refused_because_the_line_is_full_shows_no_dialog(
+    start_broker: Callable[..., Any],
+    paths: FixedPaths,
+    fake_gateway: FakeGateway,
+    dialog: FakeDialog,
 ) -> None:
     broker = await start_broker()
-    texts = [f"line {number}" for number in range(22)]
-    for text in texts:
-        await confirm(paths, text)
     fake_gateway.script("send_text", hang=True)
-    clients = [await RawClient.connect(paths) for _ in range(22)]
-    waiting = [asyncio.create_task(send(clients[0], texts[0], 30))]
+    texts = [f"line {number}" for number in range(22)]
+    await confirm(paths, texts[0])
     await wait_until(lambda: send_attempts(fake_gateway) == 1)
     for number in range(1, 21):
-        waiting.append(asyncio.create_task(send(clients[number], texts[number], 30)))
+        await confirm(paths, texts[number])
         await wait_until(lambda n=number: broker.writes.waiting == n)  # type: ignore[misc]
-    refused = await send(clients[21], texts[21])
+    refused = await send(await RawClient.connect(paths), texts[21])
     assert refused["error"]["code"] == "telegram_error"
     assert "too many sends waiting" in refused["error"]["message"]
-    assert await check(await hook(paths), texts[21]) == {"decision": "allow"}
+    assert len(dialog.opened) == 21  # the 22nd was refused before the person was asked
     assert send_attempts(fake_gateway) == 1
-    for task in waiting:
-        task.cancel()
 
 
 # Entering the line spends the approval -----------------------------------------------------
@@ -149,20 +158,19 @@ async def test_a_write_dropped_after_40_seconds_in_the_line_has_used_its_approva
     clock: FakeClock,
 ) -> None:
     broker = await start_broker()
-    await confirm(paths, "ahead")
-    behind_id = await confirm(paths, "behind")
     fake_gateway.script("send_text", hang=True)
-    first, second = await RawClient.connect(paths), await RawClient.connect(paths)
-    running = asyncio.create_task(send(first, "ahead", 30))
+    await confirm(paths, "ahead")
     await wait_until(lambda: send_attempts(fake_gateway) == 1)
-    queued = asyncio.create_task(send(second, "behind"))
+    behind_id = await confirm(paths, "behind")
     await wait_until(lambda: broker.writes.waiting == 1)
+    second = await RawClient.connect(paths)
+    queued = asyncio.create_task(send(second, "behind"))
     clock.advance(41)
     broker.sweep()
     dropped = await queued
     assert dropped["error"]["code"] == "telegram_timeout"
     assert "not sent" in dropped["error"]["message"].lower()
-    assert (await send(second, "behind"))["error"]["code"] == "needs_confirmation"
+    assert (await send(second, "behind"))["error"]["code"] == "declined"  # a new dialog
     assert send_attempts(fake_gateway, "behind") == 0
     diagnostics = paths.diagnostics.read_text()
     assert (
@@ -170,23 +178,22 @@ async def test_a_write_dropped_after_40_seconds_in_the_line_has_used_its_approva
         in diagnostics
     )
     assert "behind" not in diagnostics.replace("approval", "")  # never the message text
-    running.cancel()
 
 
 async def test_a_write_refused_by_a_flood_wait_has_used_its_approval(
     start_broker: Callable[..., Any], paths: FixedPaths, fake_gateway: FakeGateway
 ) -> None:
     await start_broker()
-    await confirm(paths, "flooded")
     fake_gateway.script("send_text", error=FloodWait(5))
-    server = await RawClient.connect(paths)
     started = time.monotonic()
+    await confirm(paths, "flooded")
+    server = await RawClient.connect(paths)
     refused = await send(server, "flooded")
     assert time.monotonic() - started < 1
     assert refused["error"]["code"] == "flood_wait"
     assert refused["error"]["retry_after"] == 5
     assert "nothing was sent" in refused["error"]["message"]
-    assert (await send(server, "flooded"))["error"]["code"] == "needs_confirmation"
+    assert (await send(server, "flooded"))["error"]["code"] == "declined"
     assert send_attempts(fake_gateway) == 1
 
 
@@ -194,13 +201,13 @@ async def test_a_write_that_timed_out_has_used_its_approval(
     start_broker: Callable[..., Any], paths: FixedPaths, fake_gateway: FakeGateway
 ) -> None:
     await start_broker(call_limit=0.3)
-    await confirm(paths, "slow")
     fake_gateway.script("send_text", hang=True)
-    server = await RawClient.connect(paths)
     started = time.monotonic()
+    await confirm(paths, "slow")
+    server = await RawClient.connect(paths)
     assert (await send(server, "slow"))["error"]["code"] == "outcome_unknown"
     assert time.monotonic() - started < 2
-    assert (await send(server, "slow"))["error"]["code"] == "needs_confirmation"
+    assert (await send(server, "slow"))["error"]["code"] == "declined"
     assert send_attempts(fake_gateway) == 1
 
 
@@ -211,7 +218,7 @@ async def test_a_sent_write_has_used_its_approval(
     await confirm(paths, "once")
     server = await RawClient.connect(paths)
     assert (await send(server, "once"))["ok"] is True
-    assert (await send(server, "once"))["error"]["code"] == "needs_confirmation"
+    assert (await send(server, "once"))["error"]["code"] == "declined"
     assert [sent.text for sent in fake_gateway.sent] == ["once"]
 
 
@@ -222,12 +229,12 @@ async def test_a_write_lost_with_a_dropped_connection_is_never_sent_again(
     start_broker: Callable[..., Any], paths: FixedPaths, fake_gateway: FakeGateway
 ) -> None:
     await start_broker()
-    await confirm(paths, "dropped")
     fake_gateway.script("send_text", drop_after_send=True)
+    await confirm(paths, "dropped")
     server = await RawClient.connect(paths)
     assert (await send(server, "dropped"))["error"]["code"] == "outcome_unknown"
     assert (await list_chats(server))["ok"] is True
-    assert (await send(server, "dropped"))["error"]["code"] == "needs_confirmation"
+    assert (await send(server, "dropped"))["error"]["code"] == "declined"
     assert send_attempts(fake_gateway) == 1
 
 
@@ -238,8 +245,8 @@ async def test_a_write_running_at_the_idle_limit_is_sent_once_and_the_broker_wai
     clock: FakeClock,
 ) -> None:
     broker = await start_broker()
-    await confirm(paths, "at the limit")
     fake_gateway.script("send_text", delay=0.3)
+    await confirm(paths, "at the limit")
     server = await RawClient.connect(paths)
     running = asyncio.create_task(send(server, "at the limit"))
     await wait_until(lambda: send_attempts(fake_gateway) == 1)
@@ -255,62 +262,69 @@ async def test_a_write_running_at_the_idle_limit_is_sent_once_and_the_broker_wai
 
 
 async def test_a_queued_write_whose_caller_left_is_not_started(
-    start_broker: Callable[..., Any], paths: FixedPaths, fake_gateway: FakeGateway
+    start_broker: Callable[..., Any],
+    paths: FixedPaths,
+    fake_gateway: FakeGateway,
+    dialog: FakeDialog,
 ) -> None:
     broker = await start_broker()
-    await confirm(paths, "first")
-    approval_id = await confirm(paths, "left behind")
     fake_gateway.script("send_text", delay=0.4)
-    first, leaving = await RawClient.connect(paths), await RawClient.connect(paths)
-    running = asyncio.create_task(send(first, "first"))
+    await confirm(paths, "first")
     await wait_until(lambda: send_attempts(fake_gateway) == 1)
+    leaving = await RawClient.connect(paths)
     request = {
         "jsonrpc": "2.0",
         "id": 9,
         "method": "tool.call",
-        "params": {"tool": "tg_messages_send", "args": {"chat": 101, "text": "left behind"}},
+        "params": {"tool": SEND, "args": send_args("left behind")},
     }
+    dialog.then("allow")
     leaving.writer.write(json.dumps(request).encode() + b"\n")
     await leaving.writer.drain()
     await wait_until(lambda: broker.writes.waiting == 1)
     await leaving.close()
-    assert (await running)["ok"] is True
+    assert (await send(await RawClient.connect(paths), "first"))["ok"] is True
     await wait_until(lambda: broker.writes.waiting == 0)
     await asyncio.sleep(0.05)
     assert send_attempts(fake_gateway, "left behind") == 0
     again = await RawClient.connect(paths)
-    assert (await send(again, "left behind"))["error"]["code"] == "needs_confirmation"
+    assert (await send(again, "left behind"))["error"]["code"] == "declined"
+    entries = [json.loads(line) for line in paths.log.read_text().splitlines()]
+    approval_id = next(
+        e["approval_id"]
+        for e in entries
+        if e["event"] == "prompt" and "left behind" in e["content"]
+    )
     results = [
-        json.loads(line)
-        for line in paths.log.read_text().splitlines()
-        if approval_id in line and '"event":"result"' in line
+        e["result"] for e in entries if e["event"] == "result" and e["approval_id"] == approval_id
     ]
-    assert [entry["result"] for entry in results] == ["telegram_timeout"]
+    assert results == ["telegram_timeout"]
 
 
-async def test_the_40_seconds_count_from_arrival_and_include_the_connect(
+async def test_the_40_seconds_count_from_the_allow_not_from_arrival(
     start_broker: Callable[..., Any],
     paths: FixedPaths,
     fake_gateway: FakeGateway,
     clock: FakeClock,
 ) -> None:
     broker = await start_broker()
-    fake_gateway.sleep = clock.sleep
-    await confirm(paths, "running")
-    await confirm(paths, "late")
     fake_gateway.script("send_text", hang=True)
-    first, second = await RawClient.connect(paths), await RawClient.connect(paths)
-    running = asyncio.create_task(send(first, "running", 30))
+    await confirm(paths, "running")
     await wait_until(lambda: send_attempts(fake_gateway) == 1)
-    await drop_the_telegram_link(paths, fake_gateway)
-    fake_gateway.script("connect", delay=25)
-    late = asyncio.create_task(send(second, "late"))
+    asked = await asking.ask(paths, SEND, send_args("late"))
+    clock.advance(100)  # the person takes a while to answer
+    asking.press(asked)
     await wait_until(lambda: broker.writes.waiting == 1)
-    clock.advance(20)
+    clock.advance(39)
     broker.sweep()
-    assert (await late)["error"]["code"] == "telegram_timeout"
+    await asyncio.sleep(0.05)
+    assert broker.writes.waiting == 1  # still within its 40 s
+    clock.advance(2)
+    broker.sweep()
+    assert (await send(await RawClient.connect(paths), "late"))["error"]["code"] == (
+        "telegram_timeout"
+    )
     assert send_attempts(fake_gateway, "late") == 0
-    running.cancel()
 
 
 # The line on its own -------------------------------------------------------------------------
@@ -393,17 +407,15 @@ async def test_writes_run_one_at_a_time_in_arrival_order(
 ) -> None:
     broker = await start_broker()
     texts = ["one", "two", "three", "four"]
-    for text in texts:
-        await confirm(paths, text)
     fake_gateway.script("send_text", delay=0.3)
-    clients = [await RawClient.connect(paths) for _ in texts]
-    tasks = [asyncio.create_task(send(clients[0], texts[0]))]
+    await confirm(paths, texts[0])
     await wait_until(lambda: send_attempts(fake_gateway) == 1)
     for number in range(1, 4):
-        tasks.append(asyncio.create_task(send(clients[number], texts[number])))
+        await confirm(paths, texts[number])
         await wait_until(lambda n=number: broker.writes.waiting == n)  # type: ignore[misc]
     assert send_attempts(fake_gateway) == 1
-    results = await asyncio.gather(*tasks)
+    client = await RawClient.connect(paths)
+    results = await asyncio.gather(*(send(client, text) for text in texts))
     assert all(result["ok"] for result in results)
     assert [sent.text for sent in fake_gateway.sent] == texts
 

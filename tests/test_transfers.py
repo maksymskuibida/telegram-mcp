@@ -20,7 +20,15 @@ from typing import Any
 import pytest
 
 from support.brokers import FakeClock, make_broker
-from support.catalog import call, confirm, confirmed_run, downloads, logged_in, put_file
+from support.catalog import (
+    Person,
+    call,
+    confirm,
+    confirmed_run,
+    downloads,
+    logged_in,
+    put_file,
+)
 from support.rpc import RawClient
 from support.samples import ALICE
 from support.transfers import CANCEL, LIST, ManualClock, drive, settle
@@ -815,7 +823,7 @@ async def test_list_with_a_wait_answers_when_the_transfer_ends(
 
 
 async def test_a_final_send_cannot_be_cancelled(
-    approval_hook: RawClient,
+    person: Person,
     claude: RawClient,
     broker: Broker,
     world: FakeGateway,
@@ -824,7 +832,7 @@ async def test_a_final_send_cannot_be_cancelled(
 ) -> None:
     world.script("send_uploaded_file", hang=True)
     path = put_file(paths, "r.pdf", b"report")
-    done = await confirmed_run(approval_hook, claude, SEND, {"chat": ALICE.id, "path": str(path)})
+    done = await confirmed_run(person, claude, SEND, {"chat": ALICE.id, "path": str(path)})
     tid = done["data"]["transfer_id"]
     await drive(clock, lambda: str(broker.transfers.find(tid).state) == "sending")  # type: ignore[union-attr]
     refused = await call(claude, CANCEL, {"transfer_id": tid})
@@ -862,7 +870,7 @@ async def test_the_broker_does_not_stop_for_idleness_while_a_transfer_runs(
 
 
 async def test_other_calls_answer_while_an_upload_and_a_download_move(
-    approval_hook: RawClient,
+    person: Person,
     claude: RawClient,
     broker: Broker,
     world: FakeGateway,
@@ -874,16 +882,14 @@ async def test_other_calls_answer_while_an_upload_and_a_download_move(
     clip = world.add_message(ALICE.id, "clip", media="video", content=b"data")
     assert (await call(claude, DOWNLOAD, {"chat": ALICE.id, "message_id": clip.id}))["ok"]
     path = put_file(paths, "r.pdf", b"report")
-    assert (
-        await confirmed_run(approval_hook, claude, SEND, {"chat": ALICE.id, "path": str(path)})
-    )["ok"]
+    assert (await confirmed_run(person, claude, SEND, {"chat": ALICE.id, "path": str(path)}))["ok"]
     await settle()
     read = await asyncio.wait_for(
         call(claude, "tg_messages_read", {"chat": ALICE.id, "limit": 5}), 5
     )
     assert read["ok"]
     text = {"chat": ALICE.id, "text": "still here"}
-    await confirm(approval_hook, "tg_messages_send", text)
+    await confirm(person, "tg_messages_send", text)
     sent = await asyncio.wait_for(call(claude, "tg_messages_send", text), 5)
     assert sent["ok"]
     assert broker.reads.in_use == 0  # a download holds no read place while it runs

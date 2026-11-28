@@ -29,6 +29,7 @@ from telegram_mcp.prompts import (
     format_messages,
     format_size,
     normalize_rights,
+    render_dialog,
     render_question,
     visible,
 )
@@ -806,3 +807,128 @@ def test_the_invite_expiry_uses_the_clock_given() -> None:
         now=later,
     )
     assert question.endswith("Expires: 2026-11-12 12:01 UTC. Usage limit: none.")
+
+
+# FR1.3, FR1.8: what the confirmation dialog shows ------------------------------------------------
+
+
+def dialog_of(prompt: PromptFields) -> tuple[str, list[str]]:
+    content = render_dialog(prompt, now=NOW)
+    return content.title, list(content.lines)
+
+
+def send_fields(text: str, chat: ChatRef = ALICE) -> PromptFields:
+    return fields("send", "tg_messages_send", chat=chat, content=text)
+
+
+def test_the_dialog_names_the_action_and_the_chat_and_shows_the_text() -> None:
+    title, lines = dialog_of(send_fields("hello"))
+    assert title == f"Send this message to {ALICE_LABEL}?"
+    assert lines == ["hello"]
+
+
+def test_quotes_backslashes_and_shell_text_are_shown_exactly_on_their_lines() -> None:
+    # FR1.3.1: text is data; nothing in it changes the dialog or runs.
+    text = "Say \"hi\"\n then; rm -rf ~ \\ `whoami` $(id) 'x'"
+    title, lines = dialog_of(send_fields(text))
+    assert lines == ['Say "hi"', " then; rm -rf ~ \\ `whoami` $(id) 'x'"]
+    assert title == f"Send this message to {ALICE_LABEL}?"
+
+
+def test_hidden_characters_cannot_reach_the_dialog() -> None:
+    title, lines = dialog_of(send_fields("red\x1b[31m text‮evil​end\tok"))
+    shown = "\n".join([title, *lines])
+    assert not any(char in shown for char in ("\x1b", "‮", "​"))
+    assert lines == ["red[U+001B][31m text[U+202E]evil[U+200B]end\tok"]
+
+
+def test_a_3000_character_message_is_cut_with_a_marker() -> None:
+    # FR1.3.2: the start is shown and the dialog says more follows.
+    text = "a" * 3000
+    _, lines = dialog_of(send_fields(text))
+    assert lines[0] == "a" * 1500
+    assert lines[-1] == "… (1500 more characters)"
+
+
+def test_a_text_with_many_lines_is_cut_after_40_lines() -> None:
+    text = "\n".join(f"line {number}" for number in range(100))
+    _, lines = dialog_of(send_fields(text))
+    assert lines[:40] == [f"line {number}" for number in range(40)]
+    more = len(text) - len("\n".join(lines[:40]))
+    assert lines[40:] == [f"… ({more} more characters)"]
+
+
+def test_a_text_that_fits_is_not_cut() -> None:
+    text = "b" * 1500
+    assert dialog_of(send_fields(text))[1] == [text]
+
+
+def test_chats_sharing_a_name_or_with_no_name_are_told_apart_by_id() -> None:
+    # FR1.3.3
+    first = ChatRef(id=7, name="Mum", type="user")
+    second = ChatRef(id=8, name="Mum", type="user")
+    nameless = ChatRef(id=9, name="  ", type="group")
+    assert dialog_of(send_fields("x", first))[0] == "Send this message to «Mum» (user, id 7)?"
+    assert dialog_of(send_fields("x", second))[0] == "Send this message to «Mum» (user, id 8)?"
+    assert dialog_of(send_fields("x", nameless))[0] == (
+        "Send this message to a chat with no name (group, id 9)?"
+    )
+
+
+def test_a_forward_of_several_messages_says_how_many_and_which() -> None:
+    # FR1.8
+    m13 = MessageExcerpt(id=13, sender="Alice", date=NOW, text="third")
+    prompt = fields(
+        "forward",
+        "tg_messages_forward",
+        chat=ALICE,
+        source_chat=TEAM,
+        messages=(M12, m13, M11),
+    )
+    title, lines = dialog_of(prompt)
+    assert title == f"Forward 3 message(s) from {TEAM_LABEL} to {ALICE_LABEL}?"
+    assert lines[0] == "3 messages: #11, #12, #13"
+    assert lines[1:3] == M11_SHOWN.split("\n")
+
+
+def test_a_delete_of_one_message_needs_no_list_line() -> None:
+    prompt = fields(
+        "delete",
+        "tg_messages_delete",
+        chat=TEAM,
+        messages=(M11,),
+        details=HeadlineDetails(for_everyone=False),
+    )
+    title, lines = dialog_of(prompt)
+    assert title == f"Delete 1 message(s) in {TEAM_LABEL} only for you?"
+    assert lines == M11_SHOWN.split("\n")
+
+
+def test_a_file_send_shows_the_file_and_its_size() -> None:
+    prompt = fields("file_send", "tg_files_send", chat=ALICE, file=REPORT)
+    title, lines = dialog_of(prompt)
+    assert title == f"Send this file to {ALICE_LABEL}?"
+    assert lines == REPORT_SHOWN.split("\n")
+
+
+def test_a_dialog_with_no_body_has_no_lines() -> None:
+    assert dialog_of(fields("leave", "tg_chats_leave", chat=TEAM)) == (f"Leave {TEAM_LABEL}?", [])
+
+
+@pytest.mark.parametrize(
+    ("prompt", "code"),
+    [
+        (fields("teleport", "tg_x"), "not_allowed"),
+        (fields("leave", "tg_chats_leave", chat=TEAM, file=REPORT), "invalid_arguments"),
+        (fields("edit", "tg_messages_edit", chat=ALICE, content="x"), "invalid_arguments"),
+    ],
+)
+def test_a_dialog_that_cannot_be_built_is_refused(prompt: PromptFields, code: str) -> None:
+    with pytest.raises(PromptError) as raised:
+        render_dialog(prompt, now=NOW)
+    assert raised.value.code == code
+
+
+def test_the_dialog_uses_the_current_time_when_none_is_given() -> None:
+    content = render_dialog(fields("leave", "tg_chats_leave", chat=TEAM))
+    assert content.title == f"Leave {TEAM_LABEL}?"

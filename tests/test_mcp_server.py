@@ -12,11 +12,10 @@ import pytest
 from mcp import Client
 
 from support.brokers import running_broker, save_fake_session
+from support.dialogs import FakeDialog
 from support.samples import ALICE
-from telegram_mcp.broker.client import BrokerClient
 from telegram_mcp.gateway.fake import FakeGateway
-from telegram_mcp.hooks import approval_post, approval_pre
-from telegram_mcp.mcp_server import build_server, to_call_result
+from telegram_mcp.mcp_server import INSTRUCTIONS, build_server, client_limit_ms, to_call_result
 from telegram_mcp.paths import FixedPaths
 
 SEND = "tg_messages_send"
@@ -51,49 +50,54 @@ async def test_lists_every_tool_with_closed_schemas(paths: FixedPaths) -> None:
     assert len(tools) == 32
     assert all(tool.input_schema["additionalProperties"] is False for tool in tools.values())
     description = tools[SEND].description or ""
-    assert description.startswith("The first call never sends: ")
+    assert description.startswith("The person confirms every send in a dialog on their Mac")
 
 
-async def test_a_send_runs_through_check_answer_and_call(
-    paths: FixedPaths, fake_gateway: FakeGateway
+def test_the_instructions_name_the_dialog_not_a_question_box() -> None:
+    assert "dialog on their Mac" in INSTRUCTIONS
+    assert "question box" not in INSTRUCTIONS
+    assert "Do not ask in the chat first" in INSTRUCTIONS
+
+
+async def test_a_send_shows_the_dialog_inside_the_one_call(
+    paths: FixedPaths, fake_gateway: FakeGateway, dialog: FakeDialog
 ) -> None:
     save_fake_session()
     args = {"chat": str(ALICE.id), "text": "hello from claude"}
     async with running_broker(paths, fake_gateway), client(paths) as session:
-        first = await session.call_tool(SEND, args)
-        assert first.is_error
-        assert payload(first)["code"] == "needs_confirmation"
-
-        hook = BrokerClient(paths, "approval-hook", spawn=never_spawn)
-        hook_input = {"tool_name": f"mcp__plugin_telegram-mcp_telegram__{SEND}", "tool_input": args}
-        pre = await approval_pre(json.dumps(hook_input), hook)
-        reason = pre["hookSpecificOutput"]["permissionDecisionReason"]
-        question = json.loads(reason.split("exactly: question ", 1)[1].split("; options", 1)[0])
-        box = {
-            "question": question,
-            "header": "Telegram",
-            "multiSelect": False,
-            "options": [
-                {"label": "Allow", "description": "Send it"},
-                {"label": "Deny", "description": "Do not send"},
-            ],
-        }
-        post_input = {
-            "tool_name": "AskUserQuestion",
-            "tool_input": {"questions": [box]},
-            "tool_response": {"questions": [box], "answers": {question: "Allow"}},
-        }
-        await approval_post(json.dumps(post_input), hook)
-        allowed = await approval_pre(json.dumps(hook_input), hook)
-        assert allowed["hookSpecificOutput"]["permissionDecision"] == "allow"
-        await hook.close()
-
-        sent = await session.call_tool(SEND, args)
+        refused = await session.call_tool(SEND, args)
+        assert refused.is_error
+        assert payload(refused)["code"] == "declined"
+        assert fake_gateway.sent == []
+        dialog.then("allow")
+        sent = await session.call_tool(SEND, {**args, "ask_again": True})
         assert not sent.is_error
         data = payload(sent)
         assert data["chat_id"] == ALICE.id
         assert isinstance(data["message_id"], int)
+    assert [d.title for d in dialog.opened] == ["Send this message to «Alice» (user, id 101)?"] * 2
     assert [s.text for s in fake_gateway.sent] == ["hello from claude"]
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [("90000", 90_000), (" 600000 ", 600_000), ("0", None), ("-5", None), ("2m", None), ("", None)],
+)
+def test_the_client_limit_is_read_from_mcp_tool_timeout(value: str, expected: int | None) -> None:
+    assert client_limit_ms({"MCP_TOOL_TIMEOUT": value}) == expected
+    assert client_limit_ms({}) is None
+
+
+async def test_the_client_limit_reaches_the_broker(
+    paths: FixedPaths, fake_gateway: FakeGateway, dialog: FakeDialog
+) -> None:
+    # NFR2: under a 30 s client limit every write is refused, naming the limit.
+    save_fake_session()
+    server = build_server(paths, spawn=never_spawn, environ={"MCP_TOOL_TIMEOUT": "30000"})
+    async with running_broker(paths, fake_gateway), Client(server, client_info=CLAUDE) as session:
+        refused = await session.call_tool(SEND, {"chat": ALICE.id, "text": "x"})
+    assert "30 s" in payload(refused)["message"]
+    assert dialog.opened == []
 
 
 async def test_another_client_cannot_write_but_can_read(

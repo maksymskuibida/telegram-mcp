@@ -34,7 +34,9 @@ def redact_invite_links(text: str) -> str:
 
 
 EventKind = Literal["call", "prompt", "decision", "result"]
-DecisionKind = Literal["allowed", "declined", "timed_out"]
+DecisionKind = Literal["allowed", "declined", "declined_all", "timed_out", "dropped", "unavailable"]
+"""What became of one confirmation dialog (FR1.9): ``dropped`` means its caller left or ran
+out of time before the person answered; ``unavailable`` that no dialog could be shown."""
 
 
 def utc_now() -> datetime:

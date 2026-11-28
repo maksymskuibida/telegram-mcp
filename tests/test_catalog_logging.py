@@ -16,6 +16,7 @@ from support.catalog import (
     CLUB,
     PHOTO,
     PHOTO_BYTES,
+    Person,
     answer,
     call,
     check,
@@ -168,7 +169,7 @@ def field_names(value: Any) -> set[str]:
 
 
 async def run_every_u4_tool(
-    hook: RawClient, client: RawClient, world: FakeGateway, paths: FixedPaths
+    hook: Person, client: RawClient, world: FakeGateway, paths: FixedPaths
 ) -> list[dict[str, Any]]:
     """Every U4 tool once (reads, writes, the mark), returning each result."""
     results = [await call(client, tool, args) for tool, args in READS]
@@ -203,9 +204,9 @@ async def run_every_u4_tool(
 
 
 async def test_every_tool_call_and_result_is_logged_without_secrets(
-    approval_hook: RawClient, claude: RawClient, world: FakeGateway, paths: FixedPaths
+    person: Person, claude: RawClient, world: FakeGateway, paths: FixedPaths
 ) -> None:
-    results = await run_every_u4_tool(approval_hook, claude, world, paths)
+    results = await run_every_u4_tool(person, claude, world, paths)
     assert all(result["ok"] for result in results), [r for r in results if not r["ok"]]
     for result in results:
         names = field_names(result["data"])
@@ -237,11 +238,11 @@ def results_of(paths: FixedPaths, tool: str) -> list[dict[str, Any]]:
 
 
 async def test_files_are_logged_by_path_name_and_size_only(
-    approval_hook: RawClient, claude: RawClient, paths: FixedPaths
+    person: Person, claude: RawClient, paths: FixedPaths
 ) -> None:
     path = put_file(paths, "report.pdf", b"PRIVATE-CONTENT-1234")
     args = {"chat": ALICE.id, "path": str(path)}
-    accepted = await confirmed_run(approval_hook, claude, "tg_files_send", args)
+    accepted = await confirmed_run(person, claude, "tg_files_send", args)
     up = accepted["data"]["transfer_id"]
     sent_record = await finished(claude, accepted)
     download = await call(claude, "tg_media_download", {"chat": ALICE.id, "message_id": 3})
@@ -321,7 +322,7 @@ Setup = Callable[[FakeGateway], None]
     ids=["done-upload", "unknown-upload", "stalled-download", "flood-download", "refused"],
 )
 async def test_each_transfer_end_is_one_entry_with_the_nearest_error_code(
-    approval_hook: RawClient,
+    person: Person,
     claude: RawClient,
     world: FakeGateway,
     paths: FixedPaths,
@@ -335,7 +336,7 @@ async def test_each_transfer_end_is_one_entry_with_the_nearest_error_code(
     if tool == "tg_files_send":
         path = put_file(paths, "report.pdf", b"report")
         args: dict[str, Any] = {"chat": ALICE.id, "path": str(path)}
-        accepted = await confirmed_run(approval_hook, claude, tool, args)
+        accepted = await confirmed_run(person, claude, tool, args)
     else:
         accepted = await call(claude, tool, {"chat": ALICE.id, "message_id": PHOTO})
     record = await finished(claude, accepted)

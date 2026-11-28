@@ -30,7 +30,7 @@ from telegram_mcp.session_commands import logout, status
 
 ACCOUNT = "Test Person (@tester, id 4242)"
 UNREAD = "an account whose name could not be read"
-FAST = Timeouts(hello=1, answer=1, check=1, call=1, start=1, status=1, logout=1)
+FAST = Timeouts(hello=1, answer=1, call=1, write=1, start=1, status=1, logout=1)
 LOGIN_RUNNING_LOGOUT = "A login is running in another terminal; finish or cancel it first."
 LOGIN_RUNNING_STATUS = "A login is running in another terminal."
 UNKNOWN = "The logout was sent but its result is unknown; run `telegram-mcp status` to check."
@@ -439,14 +439,14 @@ async def test_status_tells_a_started_broker_from_a_running_one_and_counts_sessi
     assert script.output[1] == f"Background connection: started now (pid {pid})."
 
     sessions = [await RawClient.connect(paths) for _ in range(2)]
-    hook = await RawClient.connect(paths, client="approval-hook", client_name=None)
+    other = await RawClient.connect(paths, client="cli", client_name=None)
     script = ScriptedTerminal()
     assert await run_status(paths, script, no_broker(paths)) == 0
     assert script.output[1:] == [
         f"Background connection: running (pid {pid}).",
         "Claude sessions using it: 2.",
     ]
-    for client in [*sessions, hook]:
+    for client in [*sessions, other]:
         await client.close()
 
 

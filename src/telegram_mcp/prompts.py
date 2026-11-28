@@ -3,8 +3,10 @@ from, and the one function that turns those fields into question text (rules BR1
 BR11.7 and BR11.9).
 
 Tools never write question text. A tool's describer fills ``PromptFields``; only
-:func:`render_question` turns them into the question and the two option descriptions, so every
-value the person reads comes from a typed field, sanitised or made visible on the way."""
+:func:`render_question` (the text logged for the activity log) and :func:`render_dialog` (what
+the broker's confirmation dialog shows, FR1.3) turn them into text, through the same renderers,
+so every value the person reads comes from a typed field, sanitised or made visible on the
+way."""
 
 from __future__ import annotations
 
@@ -15,9 +17,13 @@ from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any, Literal
 
+from telegram_mcp.confirm.dialog import DialogContent
 from telegram_mcp.gateway.models import SAVED_MESSAGES, ChatRef
 
 QUESTION_LIMIT = 20_000
+DIALOG_TEXT_LIMIT = 1_500
+"""How much of a question's body the dialog shows before it is cut (FR1.3.2)."""
+DIALOG_LINE_LIMIT = 40
 MESSAGE_LIMIT = 20
 CHAT_NAME_LIMIT = 64
 MARK = "mark"
@@ -334,10 +340,15 @@ def sanitize_chat_name(name: str) -> str:
 
 
 def chat_label(chat: ChatRef) -> str:
-    """A chat by sanitised name, type and id; the account's own chat as your Saved Messages."""
+    """A chat by sanitised name, type and id; the account's own chat as your Saved Messages.
+    The id is always shown, so two chats that share a name, or a chat with no name, are told
+    apart (FR1.3.3)."""
     if chat.saved_messages:
         return f"your {SAVED_MESSAGES} (id {chat.id})"
-    return f"«{sanitize_chat_name(chat.name)}» ({chat.type}, id {chat.id})"
+    name = sanitize_chat_name(chat.name)
+    if not name.strip():
+        return f"a chat with no name ({chat.type}, id {chat.id})"
+    return f"«{name}» ({chat.type}, id {chat.id})"
 
 
 def _topic_label(topic: TopicRef | None) -> str:
@@ -610,12 +621,8 @@ _RENDERERS: dict[str, Callable[[PromptFields, str, datetime], Rendered]] = {
 }
 
 
-def render_question(
-    approval_id: str, fields: PromptFields, *, now: datetime | None = None
-) -> tuple[str, tuple[str, str]]:
-    """The exact question and the descriptions under Allow and Deny (BR11.1 to BR11.6). The
-    question is ``[tg-<id>] `` + the kind's first line, then a line break and the body when
-    there is one. Raises :class:`PromptError` when a rule is broken; nothing is cut."""
+def _render(fields: PromptFields, now: datetime | None) -> tuple[KindSpec, str, str]:
+    """The kind's row, the question's first line and its body."""
     spec = KINDS.get(fields.action)
     if spec is None:
         raise PromptError("not_allowed", NOT_ALLOWED_MESSAGE)
@@ -625,12 +632,53 @@ def render_question(
     headline, body = _RENDERERS[spec.write_kind](
         fields, headline_template, now if now is not None else datetime.now(UTC)
     )
+    return spec, headline, body
+
+
+def render_question(
+    approval_id: str, fields: PromptFields, *, now: datetime | None = None
+) -> tuple[str, tuple[str, str]]:
+    """The exact question and the descriptions under Allow and Deny (BR11.1 to BR11.6). The
+    question is ``[tg-<id>] `` + the kind's first line, then a line break and the body when
+    there is one. Raises :class:`PromptError` when a rule is broken; nothing is cut."""
+    spec, headline, body = _render(fields, now)
     question = f"[tg-{approval_id}] {headline}"
     if body:
         question += "\n" + body
     if len(question) > QUESTION_LIMIT:
         raise PromptError("invalid_arguments", TOO_LONG)
     return question, spec.descriptions_for(fields.tool)
+
+
+def render_dialog(fields: PromptFields, *, now: datetime | None = None) -> DialogContent:
+    """What the broker's confirmation dialog shows (FR1.3, FR1.8), from the same fields and
+    the same renderers as :func:`render_question`, so the dialog and the logged question never
+    disagree. The title is the question's first line; the lines are its body, cut with a
+    visible "… (N more characters)" marker past what the window shows (FR1.3.2). Hidden
+    characters were already made visible as ``[U+XXXX]`` and chat names sanitised, so no text
+    can change the dialog; line breaks stay line breaks (FR1.3.1). A call that covers several
+    messages names them all on its first line, so the cut never hides which ones (FR1.8)."""
+    _, headline, body = _render(fields, now)
+    lines: list[str] = []
+    if len(fields.messages) > 1:
+        numbers = ", ".join(f"#{m.id}" for m in sorted(fields.messages, key=lambda m: m.id))
+        lines.append(f"{len(fields.messages)} messages: {numbers}")
+    lines.extend(_cut_for_dialog(body))
+    return DialogContent(title=" ".join(headline.splitlines()), lines=tuple(lines))
+
+
+def _cut_for_dialog(body: str) -> list[str]:
+    if not body:
+        return []
+    shown = body[:DIALOG_TEXT_LIMIT]
+    shown_lines = shown.split("\n")
+    if len(shown_lines) > DIALOG_LINE_LIMIT:
+        shown_lines = shown_lines[:DIALOG_LINE_LIMIT]
+        shown = "\n".join(shown_lines)
+    more = len(body) - len(shown)
+    if more > 0:
+        shown_lines.append(f"… ({more} more characters)")
+    return shown_lines
 
 
 def build_send_question(

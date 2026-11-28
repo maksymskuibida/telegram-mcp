@@ -1,8 +1,8 @@
 #!/bin/sh
 # Installs, moves or removes the telegram-mcp plugin for Claude Code, at one release tag.
 #
-#   curl -fsSL https://raw.githubusercontent.com/maksymskuibida/telegram-mcp/v0.1.0/install.sh | sh
-#   curl -fsSL https://raw.githubusercontent.com/maksymskuibida/telegram-mcp/v0.1.0/install.sh | sh -s -- --uninstall
+#   curl -fsSL https://raw.githubusercontent.com/maksymskuibida/telegram-mcp/v0.2.0/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/maksymskuibida/telegram-mcp/v0.2.0/install.sh | sh -s -- --uninstall
 #   sh install.sh [--tag vX.Y.Z] [--uninstall] [--help]
 #
 # It changes nothing until every check has passed. It only uses the documented `claude plugin`
@@ -14,7 +14,7 @@
 set -eu
 
 # The tag this copy of the script installs; it always equals "v" plus the plugin's version.
-DEFAULT_TAG="v0.1.0"
+DEFAULT_TAG="v0.2.0"
 REPO="maksymskuibida/telegram-mcp"
 MARKETPLACE="telegram-mcp"
 PLUGIN_ID="telegram-mcp@telegram-mcp"
@@ -204,7 +204,7 @@ check_installed() {
     fail "$message"
 }
 
-# Ends a process and every process under it (a hook run starts uvx, which starts Python).
+# Ends a process and every process under it (the warm-up starts uvx, which starts Python).
 kill_tree() {
     for child in $(pgrep -P "$1" 2>/dev/null); do
         kill_tree "$child"
@@ -235,21 +235,23 @@ run_limited() {
     return "$job_status"
 }
 
-run_guard_once() {
-    printf '{}' | CLAUDE_PLUGIN_ROOT="$install_path" sh "$install_path/hooks/run" guard >/dev/null
+# Runs the plugin's command once, exactly as the MCP server is started, so uv has every package
+# cached before Claude Code's first call. `--version` starts no background process.
+run_command_once() {
+    uvx --quiet --constraints "$install_path/constraints.txt" --from "$install_path" \
+        telegram-mcp --version </dev/null >/dev/null
 }
 
-# Runs the guard hook once so uv has every package cached before Claude Code's first call.
-warm_up_guard() {
-    if [ -z "$install_path" ] || [ ! -f "$install_path/hooks/run" ]; then
-        warn "the plugin folder was not found, so the guard hook was not prepared; the first call in Claude Code may be slow."
+warm_up() {
+    if [ -z "$install_path" ] || [ ! -f "$install_path/constraints.txt" ]; then
+        warn "the plugin folder was not found, so its Python packages were not prepared; the first call in Claude Code may be slow."
         return 0
     fi
-    say "Preparing the guard hook (the first run downloads the Python packages; this can take a minute)..."
-    if run_limited "$WARMUP_SECONDS" run_guard_once; then
-        say "The guard hook is ready."
+    say "Preparing the plugin's Python packages (the first run downloads them; this can take a minute)..."
+    if run_limited "$WARMUP_SECONDS" run_command_once; then
+        say "The plugin's packages are ready."
     else
-        warn "the guard hook did not finish its first run (exit $job_status). The plugin is installed; the first call in Claude Code may be slow, or blocked once until uv has its packages."
+        warn "preparing the plugin's packages did not finish (exit $job_status). The plugin is installed; the first call in Claude Code may be slow."
     fi
 }
 
@@ -290,8 +292,8 @@ install() {
         fail "$message"
     }
     check_installed
-    say "telegram-mcp $tag is installed for Claude Code (user scope), with its MCP server and hooks."
-    warm_up_guard
+    say "telegram-mcp $tag is installed for Claude Code (user scope), with its MCP server."
+    warm_up
     print_next_steps
 }
 
@@ -304,7 +306,7 @@ uninstall() {
     if [ "$plugin_installed" = "1" ]; then
         claude_step plugin uninstall "$PLUGIN_ID" --scope user ||
             fail "'claude plugin uninstall $PLUGIN_ID --scope user' failed (exit $step_status); nothing was removed."
-        say "Removed the telegram-mcp plugin (its MCP server and hooks) from Claude Code."
+        say "Removed the telegram-mcp plugin (its MCP server) from Claude Code."
     fi
     if [ "$mp_kind" != "none" ]; then
         claude_step plugin marketplace remove "$MARKETPLACE" ||

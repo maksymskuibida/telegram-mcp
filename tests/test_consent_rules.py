@@ -1,8 +1,9 @@
-"""The ConsentGate's U2 rules, written before the code (team Testing Posture): kinds, the
-120 s and 60 s windows, repeat calls, ask_again and marks.
+"""The ConsentGate's U2 rules, written before the code (team Testing Posture): kinds, repeat
+calls, the 60 s remembered outcomes, ask_again and marks.
 
-Covers BR10.1 to BR10.3, BR12.1 to BR12.6, BR13.2, BR13.6, BR13.8; NFR2.1, NFR3.1 to NFR3.6.
-Time is a controllable clock; no test sleeps."""
+Covers BR10.1 to BR10.3, BR12.4 to BR12.6, BR13.2, BR13.6, BR13.8; NFR2.1, NFR3.1, NFR3.4 to
+NFR3.6; and FR1.5 now that the person answers in the broker's dialog (``confirm`` and
+``decline``). Time is a controllable clock; no test sleeps."""
 
 from __future__ import annotations
 
@@ -134,18 +135,14 @@ def check(gate: ConsentGate, kind: str = "send", text: str = "hello", **options:
     return gate.check(fields.tool, digest_of(fields.tool, text=text), fields, **options)
 
 
-def pick(gate: ConsentGate, asked: Ask, choice: str = "Allow", **overrides: Any) -> str:
-    approval = asked.approval
-    descriptions = overrides.pop("descriptions", list(approval.option_descriptions))
-    result = gate.answer(
-        overrides.pop("question", approval.question),
-        ["Allow", "Deny"],
-        choice,
-        option_descriptions=descriptions,
-        multi_select=False,
-        from_hook=True,
-    )
-    return str(result.outcome)
+def pick(gate: ConsentGate, asked: Ask, choice: str = "Allow") -> None:
+    """The person's answer in the dialog, as the broker tells it to the gate."""
+    if choice == "Allow":
+        assert gate.confirm(asked.approval.id) is asked.approval
+    elif choice == "Deny":
+        assert gate.decline(asked.approval.id, "declined") is asked.approval
+    else:
+        assert gate.decline(asked.approval.id, "timed_out") is asked.approval
 
 
 # BR10.1: the kind row ------------------------------------------------------------------------
@@ -192,32 +189,23 @@ def test_the_effective_kind_of_the_read_tool_follows_mark_read(gate: ConsentGate
     assert gate.effective_kind("tg_unknown", {}) is ActionKind.WRITE
 
 
-# BR11.6: the stored pair ---------------------------------------------------------------------
+# BR11.6: the stored fields -------------------------------------------------------------------
 
 
-def test_each_approval_stores_its_kinds_descriptions(gate: ConsentGate) -> None:
+def test_each_approval_stores_its_kind_and_fields(gate: ConsentGate) -> None:
     deleting = ask(gate, "delete").approval
     assert deleting.option_descriptions == ("Delete them", "Do not delete")
     assert deleting.write_kind == "delete"
     assert deleting.prompt == FIELDS["delete"]
 
 
-def test_an_answer_is_matched_against_the_stored_pair_not_the_send_pair(
-    gate: ConsentGate,
-) -> None:
-    asked = ask(gate, "delete")
-    assert pick(gate, asked, descriptions=["Send it", "Do not send"]) == "unknown"
-    assert asked.approval.status is ApprovalStatus.PENDING
-    assert pick(gate, asked) == "confirmed"
-
-
-# BR10.3, NFR3.1: single use for every kind -------------------------------------------------------
+# BR10.3, NFR3.1, FR1.5: one Allow covers one call, for every kind -----------------------------
 
 
 @pytest.mark.parametrize("kind", sorted(FIELDS))
 def test_one_allow_is_used_once_for_every_kind(gate: ConsentGate, kind: str) -> None:
     asked = ask(gate, kind)
-    assert pick(gate, asked) == "confirmed"
+    pick(gate, asked)
     digest = asked.approval.args_digest
     assert gate.consume(FIELDS[kind].tool, digest) is not None
     assert gate.consume(FIELDS[kind].tool, digest) is None
@@ -226,69 +214,12 @@ def test_one_allow_is_used_once_for_every_kind(gate: ConsentGate, kind: str) -> 
     assert again.approval.id != asked.approval.id
 
 
-def test_options_are_always_allow_and_deny(gate: ConsentGate) -> None:
-    for kind in FIELDS:
-        assert ask(gate, kind).approval.options == ("Allow", "Deny")
-
-
-# BR12.2, NFR3.2: an Allow is usable 60 s from the pick --------------------------------------------
-
-
-def test_an_allow_picked_at_110_s_is_usable_at_169_s(gate: ConsentGate, clock: FakeClock) -> None:
+def test_an_answered_approval_cannot_be_answered_again(gate: ConsentGate) -> None:
     asked = ask(gate)
-    clock.at(110)
-    assert pick(gate, asked) == "confirmed"
-    assert asked.approval.use_by == NOW + timedelta(seconds=170)
-    clock.at(169)
-    assert isinstance(check(gate), Allow)
-    assert gate.consume(SEND, asked.approval.args_digest) is not None
-
-
-def test_an_allow_picked_at_110_s_is_not_usable_at_171_s(
-    gate: ConsentGate, clock: FakeClock
-) -> None:
-    asked = ask(gate)
-    clock.at(110)
-    pick(gate, asked)
-    clock.at(171)
-    assert gate.consume(SEND, asked.approval.args_digest) is None
-    assert asked.approval.status is ApprovalStatus.EXPIRED
-    assert gate.recent_outcome(asked.approval.args_digest) is None
-
-
-def test_an_unused_allow_is_reported_by_the_sweep_and_the_next_call_asks_again(
-    gate: ConsentGate, clock: FakeClock
-) -> None:
-    asked = ask(gate)
-    pick(gate, asked)
-    clock.advance(61)
-    assert [(a.id, previous) for a, previous in gate.sweep()] == [
-        (asked.approval.id, ApprovalStatus.CONFIRMED)
-    ]
-    again = check(gate)
-    assert isinstance(again, Ask)
-    assert again.approval.id != asked.approval.id
-
-
-# BR12.1, BR12.3, NFR3.3: 120 s to answer; unknown picks -------------------------------------------
-
-
-def test_a_pick_at_125_s_with_no_sweep_is_unknown(gate: ConsentGate, clock: FakeClock) -> None:
-    asked = ask(gate)
-    clock.at(125)
-    assert pick(gate, asked) == "unknown"
-    assert asked.approval.status is ApprovalStatus.EXPIRED
-    assert gate.consume(SEND, asked.approval.args_digest) is None
-
-
-def test_an_unknown_id_or_an_answered_approval_changes_nothing(gate: ConsentGate) -> None:
-    asked = ask(gate)
-    forged = asked.approval.question.replace(asked.approval.id, "aaaaaaaaaa")
-    assert pick(gate, asked, question=forged) == "unknown"
-    assert pick(gate, asked, "Deny") == "declined"
+    pick(gate, asked, "Deny")
     outcome = gate.recent_outcome(asked.approval.args_digest)
     assert outcome is not None
-    assert pick(gate, asked, "Allow") == "unknown"
+    assert gate.confirm(asked.approval.id) is None
     assert asked.approval.status is ApprovalStatus.DECLINED
     assert gate.recent_outcome(asked.approval.args_digest) == outcome
 
@@ -317,23 +248,27 @@ def test_a_different_call_after_a_deny_is_asked(gate: ConsentGate) -> None:
 def test_after_a_timeout_the_same_call_is_refused_timed_out_for_60_s(
     gate: ConsentGate, clock: FakeClock
 ) -> None:
-    ask(gate)
+    asked = ask(gate)
     clock.at(121)
-    assert check(gate) == Refuse("timed_out", TIMED_OUT_MESSAGE)
-    clock.at(180)
+    pick(gate, asked, "timeout")
     assert check(gate) == Refuse("timed_out", TIMED_OUT_MESSAGE)
     clock.at(181)
+    assert check(gate) == Refuse("timed_out", TIMED_OUT_MESSAGE)
+    clock.at(182)
     assert isinstance(check(gate), Ask)
 
 
-def test_the_remembered_outcome_is_visible_to_tool_call(gate: ConsentGate) -> None:
+def test_the_remembered_outcome_is_visible_to_tool_call(
+    gate: ConsentGate, clock: FakeClock
+) -> None:
     asked = ask(gate)
+    clock.advance(30)
     pick(gate, asked, "Deny")
     outcome = gate.recent_outcome(asked.approval.args_digest)
     assert outcome is not None
     assert outcome.outcome == "declined"
     assert outcome.approval_id == asked.approval.id
-    assert outcome.until == NOW + timedelta(seconds=60)
+    assert outcome.until == NOW + timedelta(seconds=90)
 
 
 def test_a_lookup_answers_without_fields_until_a_new_question_is_needed(
@@ -342,9 +277,10 @@ def test_a_lookup_answers_without_fields_until_a_new_question_is_needed(
     digest = digest_of(SEND, text="hello")
     assert gate.lookup(SEND, digest) is None
     asked = ask(gate)
-    assert gate.lookup(SEND, digest) == asked
-    pick(gate, asked)
-    assert isinstance(gate.lookup(SEND, digest), Allow)
+    pending = gate.lookup(SEND, digest)
+    assert isinstance(pending, Refuse)  # the same call is already waiting for the person
+    pick(gate, asked, "Deny")
+    assert gate.lookup(SEND, digest) == Refuse("declined", DECLINED_MESSAGE)
 
 
 # BR12.5, NFR3.4: ask_again ------------------------------------------------------------------------
@@ -360,18 +296,12 @@ def test_ask_again_drops_the_outcome_and_asks_a_new_question(gate: ConsentGate) 
     assert [(e.kind, e.approval_id) for e in events] == [("ask_again", first.approval.id)]
 
 
-def test_ask_again_never_changes_status_or_use_by(gate: ConsentGate, clock: FakeClock) -> None:
-    asked = ask(gate)
-    pick(gate, asked)
-    use_by = asked.approval.use_by
-    assert isinstance(check(gate, ask_again=True), Allow)
-    assert asked.approval.status is ApprovalStatus.CONFIRMED
-    assert asked.approval.use_by == use_by
-    pending = ask(gate, text="other")
-    assert check(gate, text="other", ask_again=True) == pending
+def test_ask_again_never_changes_a_pending_approval(gate: ConsentGate) -> None:
+    pending = ask(gate)
+    refused = check(gate, ask_again=True)
+    assert isinstance(refused, Refuse)
     assert pending.approval.status is ApprovalStatus.PENDING
-    assert pending.approval.use_by is None
-    assert [e.kind for e in gate.drain_events()] == ["ask_again_unneeded", "ask_again_unneeded"]
+    assert [e.kind for e in gate.drain_events()] == ["ask_again_unneeded"]
 
 
 def test_ask_again_without_a_remembered_outcome_changes_nothing(gate: ConsentGate) -> None:
@@ -416,9 +346,8 @@ def test_the_ask_again_window_restarts_after_10_minutes(
     assert isinstance(check(gate, ask_again=True), Ask)
 
 
-def test_ask_again_also_reopens_after_a_timeout(gate: ConsentGate, clock: FakeClock) -> None:
-    ask(gate)
-    clock.advance(121)
+def test_ask_again_also_reopens_after_a_timeout(gate: ConsentGate) -> None:
+    pick(gate, ask(gate), "timeout")
     assert isinstance(check(gate), Refuse)
     assert isinstance(check(gate, ask_again=True), Ask)
 
@@ -450,16 +379,15 @@ def test_the_sweep_forgets_outcomes_once_their_window_is_over(
     assert gate.remembered_count() == 0
 
 
-def test_the_sweep_reports_an_unanswered_question_and_remembers_it(
-    gate: ConsentGate, clock: FakeClock
-) -> None:
-    asked = ask(gate)
-    clock.advance(121)
-    assert [(a.id, p) for a, p in gate.sweep()] == [(asked.approval.id, ApprovalStatus.PENDING)]
-    outcome = gate.recent_outcome(asked.approval.args_digest)
-    assert outcome is not None
-    assert outcome.outcome == "timed_out"
-    assert outcome.until == NOW + timedelta(seconds=180)
+def test_the_sweep_forgets_answered_approvals(gate: ConsentGate) -> None:
+    pick(gate, ask(gate), "Deny")
+    allowed = ask(gate, text="other")
+    pick(gate, allowed)
+    gate.consume(SEND, allowed.approval.args_digest)
+    open_one = ask(gate, text="still open")
+    gate.sweep()
+    assert gate.open_count() == 1
+    assert open_one.approval.status is ApprovalStatus.PENDING
 
 
 # BR13.2, BR13.6, BR13.8: marks -------------------------------------------------------------------
@@ -518,5 +446,5 @@ def test_a_withdrawn_approval_is_gone(gate: ConsentGate) -> None:
     asked = ask(gate)
     gate.withdraw(asked.approval.id)
     assert gate.open_count() == 0
-    assert pick(gate, asked) == "unknown"
+    assert gate.confirm(asked.approval.id) is None
     assert gate.recent_outcome(asked.approval.args_digest) is None

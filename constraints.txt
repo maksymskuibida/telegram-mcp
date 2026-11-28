@@ -74,6 +74,10 @@ pydantic-core==2.50.4
     # via pydantic
 pyjwt==2.15.1
     # via mcp
+pyobjc-core==13.1 ; sys_platform == 'darwin'
+    # via pyobjc-framework-cocoa
+pyobjc-framework-cocoa==13.1 ; sys_platform == 'darwin'
+    # via telegram-mcp
 python-multipart==0.0.33
     # via mcp
 pywin32==312 ; sys_platform == 'win32'

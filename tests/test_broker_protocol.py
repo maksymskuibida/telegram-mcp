@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from support.brokers import make_broker, running_broker, save_fake_session
+from support.dialogs import FakeDialog
 from support.rpc import RawClient
 from support.samples import ALICE
 from telegram_mcp.broker.lock import read_lock
@@ -195,34 +196,24 @@ async def test_a_bad_settings_file_is_held_and_ordinary_work_continues(
 
 
 async def test_a_confirmed_send_logs_call_prompt_decision_and_result(
-    paths: FixedPaths, fake_gateway: FakeGateway
+    paths: FixedPaths, fake_gateway: FakeGateway, dialog: FakeDialog
 ) -> None:
     save_fake_session()
     async with running_broker(paths, fake_gateway):
-        hook = await RawClient.connect(paths, client="approval-hook", client_name=None)
         args = {"chat": ALICE.id, "text": "logged text"}
-        asked = await hook.result("approval.check", {"tool": "tg_messages_send", "args": args})
-        await hook.result(
-            "approval.answer",
-            {
-                "question": asked["question"],
-                "options": ["Allow", "Deny"],
-                "option_descriptions": ["Send it", "Do not send"],
-                "multi_select": False,
-                "pick": "Allow",
-            },
-        )
+        dialog.then("allow")
         server = await RawClient.connect(paths)
         sent = await server.result("tool.call", {"tool": "tg_messages_send", "args": args})
         assert sent["ok"] is True
     entries = [json.loads(line) for line in paths.log.read_text().splitlines()]
     events = [(e["event"], e["client"], e["decision"], e["result"]) for e in entries]
     assert events == [
-        ("prompt", "approval-hook", None, "ok"),
-        ("decision", "approval-hook", "allowed", "ok"),
         ("call", "mcp-server:claude-code", None, "ok"),
+        ("prompt", "mcp-server:claude-code", None, "ok"),
+        ("decision", "mcp-server:claude-code", "allowed", "ok"),
         ("result", "mcp-server:claude-code", None, "ok"),
     ]
-    assert all(e["approval_id"] == asked["approval_id"] for e in entries if e["event"] != "call")
-    assert entries[2]["content"] == "logged text"
+    approval_id = entries[1]["approval_id"]
+    assert all(e["approval_id"] == approval_id for e in entries if e["event"] != "call")
+    assert entries[0]["content"] == "logged text"
     assert entries[3]["chat_id"] == ALICE.id

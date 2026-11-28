@@ -10,9 +10,10 @@ from typing import Any
 
 import pytest
 
+from support import asking
 from support.brokers import FakeClock, broker_starter, save_fake_session, wait_until
 from support.rpc import RawClient
-from support.writes import check, hook, list_chats
+from support.writes import SEND, list_chats, send_args
 from telegram_mcp.broker.lock import LockProbe, probe_lock, read_lock
 from telegram_mcp.broker.server import Broker
 from telegram_mcp.gateway.fake import FakeGateway
@@ -146,13 +147,18 @@ async def test_a_request_arriving_during_the_stop_is_not_served(
     assert "list_chats" not in fake_gateway.call_names()
 
 
-async def test_an_idle_stop_never_drops_a_live_approval(
+async def test_an_idle_stop_never_happens_while_a_dialog_is_open(
     start_broker: Callable[..., Awaitable[Broker]], paths: FixedPaths, clock: FakeClock
 ) -> None:
     broker = await start_broker()
-    asked = await check(await hook(paths), "left unanswered")
-    clock.advance(600)
-    assert broker.gate.open_count() == 0  # expired after 120 s, long before the idle limit
+    asked = await asking.ask(paths, SEND, send_args("left unanswered"))
+    clock.advance(601)
+    broker.sweep()  # the write call is still running: no idle stop
+    assert not broker._stopped.is_set()
+    timed = await asking.result(SEND, send_args("left unanswered"))
+    assert timed is not None
+    assert timed["error"]["code"] == "timed_out"
+    clock.advance(601)
     broker.sweep()
     await asyncio.wait_for(broker.wait_stopped(), 3)
     timed_out = [
@@ -160,21 +166,19 @@ async def test_an_idle_stop_never_drops_a_live_approval(
         for line in paths.log.read_text().splitlines()
         if asked["approval_id"] in line and '"timed_out"' in line
     ]
-    assert len(timed_out) == 1
+    assert len(timed_out) == 2  # the decision and the call's result
 
 
-async def test_status_counts_the_two_sessions_not_the_hook_or_the_status_command(
+async def test_status_counts_the_two_sessions_not_the_status_command(
     start_broker: Callable[..., Awaitable[Broker]], paths: FixedPaths
 ) -> None:
     await start_broker()
     sessions = [await RawClient.connect(paths) for _ in range(2)]
-    approval_hook = await hook(paths)
     status_client = await RawClient.connect(paths, client="cli")
     assert (await status_client.result("broker.status"))["clients"] == 2
     await sessions[0].close()
     await asyncio.sleep(0.05)
     assert (await status_client.result("broker.status"))["clients"] == 1
-    await approval_hook.close()
 
 
 async def test_idle_seconds_is_the_time_idle_before_the_status_request(

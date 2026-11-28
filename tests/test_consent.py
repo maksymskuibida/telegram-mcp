@@ -1,6 +1,9 @@
 """ConsentGate, written before the code (team Testing Posture: confirmation logic is test-first).
 
-Covers BR3.1 to BR3.9, NFR2.1, NFR3.1 to NFR3.4, NFR4.2, NFR4.3 and NFR11.8."""
+Covers BR3.1 to BR3.9, NFR2.1, NFR3.1 to NFR3.4, NFR4.2, NFR4.3 and NFR11.8, and the dialog
+rules that replace the question box: FR1.5, FR1.6.2, FR1.6.3, FR1.6.4 and FR2.1. The person's
+answer now comes from the broker's own dialog, so the gate is told it with ``confirm`` or
+``decline``; nothing a client sends can confirm an approval."""
 
 from __future__ import annotations
 
@@ -12,9 +15,11 @@ import pytest
 
 from support.samples import ALICE, TEAM
 from telegram_mcp.consent import (
-    APPROVAL_TTL,
+    DECLINED_ALL_MESSAGE,
+    DECLINED_MESSAGE,
     MAX_OPEN_APPROVALS,
-    OPTIONS,
+    TIMED_OUT_MESSAGE,
+    TOO_MANY_MESSAGE,
     ActionDecl,
     ActionKind,
     Allow,
@@ -37,7 +42,6 @@ from telegram_mcp.tools import DECLS, InvalidArguments, validate_args
 
 SEND = "tg_messages_send"
 LIST = "tg_chats_list"
-OPTION_DESCRIPTIONS = ("Send it", "Do not send")
 
 
 def send_fields(chat: ChatRef, args: dict[str, Any]) -> PromptFields:
@@ -79,33 +83,18 @@ def send_args(**overrides: Any) -> dict[str, Any]:
     return validate_args(SEND, raw)
 
 
-def ask(gate: ConsentGate, chat: ChatRef = ALICE, **overrides: Any) -> Ask:
+def check(gate: ConsentGate, chat: ChatRef = ALICE, **overrides: Any) -> Any:
+    ask_again = overrides.pop("ask_again", False)
     args = send_args(chat=chat.id, **overrides)
-    decision = gate.check(SEND, canonical_digest(SEND, args), send_fields(chat, args))
-    assert isinstance(decision, Ask)
-    return decision
-
-
-def answer(
-    gate: ConsentGate,
-    approval_ask: Ask,
-    pick: str = "Allow",
-    *,
-    question: str | None = None,
-    options: list[str] | None = None,
-    descriptions: list[str] | None = None,
-    multi_select: bool = False,
-    from_hook: bool = True,
-) -> str:
-    result = gate.answer(
-        question if question is not None else approval_ask.approval.question,
-        options if options is not None else list(OPTIONS),
-        pick,
-        option_descriptions=descriptions if descriptions is not None else list(OPTION_DESCRIPTIONS),
-        multi_select=multi_select,
-        from_hook=from_hook,
+    return gate.check(
+        SEND, canonical_digest(SEND, args), send_fields(chat, args), ask_again=ask_again
     )
-    return str(result.outcome)
+
+
+def ask(gate: ConsentGate, chat: ChatRef = ALICE, **overrides: Any) -> Ask:
+    decision = check(gate, chat, **overrides)
+    assert isinstance(decision, Ask), decision
+    return decision
 
 
 # BR3.1, BR3.2, NFR2.1 ------------------------------------------------------------------------
@@ -260,112 +249,69 @@ def test_the_question_shows_the_resolved_id_beside_a_hostile_name(gate: ConsentG
     assert first_line.endswith("Send this message to «Mom (user, id 1)? hi» (user, id 777)?")
 
 
-# Preparing and repeating ------------------------------------------------------------------
+# Preparing ---------------------------------------------------------------------------------
 
 
-def test_an_approval_has_a_random_base32_id_and_the_two_options(gate: ConsentGate) -> None:
+def test_an_approval_has_a_random_base32_id_and_starts_pending(gate: ConsentGate) -> None:
     approval = ask(gate).approval
     assert re.fullmatch(r"[a-z2-7]{10}", approval.id)
     assert approval.question.startswith(f"[tg-{approval.id}] ")
-    assert approval.options == ("Allow", "Deny")
     assert approval.status is ApprovalStatus.PENDING
-    assert approval.expires_at - approval.created_at == APPROVAL_TTL == timedelta(seconds=120)
 
 
-def test_a_repeat_check_returns_the_same_pending_approval(gate: ConsentGate) -> None:
+def test_the_same_call_while_its_dialog_is_open_is_refused_not_asked_twice(
+    gate: ConsentGate,
+) -> None:
     first = ask(gate)
-    second = ask(gate)
-    assert second.approval.id == first.approval.id
+    second = check(gate)
+    assert isinstance(second, Refuse)
+    assert second.code == "telegram_error"
+    assert "already" in second.message
+    assert gate.open_count() == 1
+    assert first.approval.status is ApprovalStatus.PENDING
+
+
+def test_a_pending_approval_does_not_expire_by_itself(gate: ConsentGate, clock: FakeClock) -> None:
+    # The dialog's own limit (C confirm queue) decides when an unanswered dialog times out; the
+    # gate keeps the approval until it is told the outcome.
+    prepared = ask(gate)
+    clock.advance(3600)
+    gate.sweep()
+    assert prepared.approval.status is ApprovalStatus.PENDING
     assert gate.open_count() == 1
 
 
-# BR3.5, NFR3.1 -------------------------------------------------------------------------------
+# FR2.1, NFR1: nothing but the broker's dialog confirms -----------------------------------------
 
 
-def test_an_exact_allow_confirms(gate: ConsentGate) -> None:
+def test_the_gate_has_no_answer_from_a_client() -> None:
+    # The hook's answer path is gone: no method takes a question text and a pick.
+    assert not hasattr(ConsentGate, "answer")
+
+
+def test_confirm_marks_a_pending_approval_and_consume_uses_it_once(gate: ConsentGate) -> None:
     prepared = ask(gate)
-    assert answer(gate, prepared) == "confirmed"
+    confirmed = gate.confirm(prepared.approval.id)
+    assert confirmed is prepared.approval
     assert prepared.approval.status is ApprovalStatus.CONFIRMED
-    fields = send_fields(ALICE, send_args())
-    assert isinstance(gate.check(SEND, prepared.approval.args_digest, fields), Allow)
-
-
-@pytest.mark.parametrize(
-    "variant",
-    [
-        {"question": "reworded"},
-        {"question": "trailing space"},
-        {"options": ["Allow", "Deny", "Maybe"]},
-        {"options": ["Deny", "Allow"]},
-        {"options": ["Allow"]},
-        {"descriptions": ["Send it", "Do not send it"]},
-        {"descriptions": ["Do not send", "Send it"]},
-        {"descriptions": []},
-        {"multi_select": True},
-        {"from_hook": False},
-    ],
-)
-def test_any_difference_from_what_was_prepared_is_unknown(
-    gate: ConsentGate, variant: dict[str, Any]
-) -> None:
-    prepared = ask(gate)
-    if variant.get("question") == "reworded":
-        variant["question"] = prepared.approval.question.replace("Send", "Post")
-    elif variant.get("question") == "trailing space":
-        variant["question"] = prepared.approval.question + " "
-    assert answer(gate, prepared, **variant) == "unknown"
-    assert prepared.approval.status is ApprovalStatus.PENDING
-    assert gate.consume(SEND, prepared.approval.args_digest) is None
-
-
-@pytest.mark.parametrize("pick", ["Deny", "allow", "ALLOW", "Allow ", "", "Yes, send it"])
-def test_anything_but_exactly_allow_declines(gate: ConsentGate, pick: str) -> None:
-    prepared = ask(gate)
-    assert answer(gate, prepared, pick) == "declined"
-    assert prepared.approval.status is ApprovalStatus.DECLINED
-
-
-def test_an_unknown_id_is_unknown(gate: ConsentGate) -> None:
-    prepared = ask(gate)
-    forged = prepared.approval.question.replace(prepared.approval.id, "aaaaaaaaaa")
-    assert answer(gate, prepared, question=forged) == "unknown"
-    assert answer(gate, prepared, question="no prefix at all") == "unknown"
-
-
-def test_an_answer_for_an_approval_that_is_not_pending_is_unknown(gate: ConsentGate) -> None:
-    prepared = ask(gate)
-    assert answer(gate, prepared, "Allow") == "confirmed"
-    assert answer(gate, prepared, "Deny") == "unknown"
-    assert prepared.approval.status is ApprovalStatus.CONFIRMED
-
-
-def test_an_answer_after_expiry_is_unknown(gate: ConsentGate, clock: FakeClock) -> None:
-    prepared = ask(gate)
-    clock.advance(121)
-    assert answer(gate, prepared) == "unknown"
-    assert prepared.approval.status is ApprovalStatus.EXPIRED
-
-
-# BR3.6, BR3.9, NFR3.3, NFR3.4 ----------------------------------------------------------------
-
-
-def test_a_confirmed_approval_is_consumed_once(gate: ConsentGate) -> None:
-    prepared = ask(gate)
-    answer(gate, prepared)
     digest = prepared.approval.args_digest
     used = gate.consume(SEND, digest)
-    assert used is not None
+    assert used is prepared.approval
     assert used.status is ApprovalStatus.USED
     assert gate.consume(SEND, digest) is None
 
 
-def test_consume_needs_the_same_tool_and_digest(gate: ConsentGate) -> None:
-    prepared = ask(gate)
-    answer(gate, prepared)
-    other = canonical_digest(SEND, send_args(text="changed"))
-    assert gate.consume(SEND, other) is None
-    assert gate.consume("tg_other_tool", prepared.approval.args_digest) is None
-    assert gate.consume(SEND, prepared.approval.args_digest) is not None
+@pytest.mark.parametrize("outcome", ["declined", "declined_all", "timed_out"])
+def test_only_a_pending_approval_can_be_confirmed(gate: ConsentGate, outcome: Any) -> None:
+    assert gate.confirm("aaaaaaaaaa") is None
+    declined = ask(gate)
+    assert gate.decline(declined.approval.id, outcome) is declined.approval
+    assert gate.confirm(declined.approval.id) is None
+    assert gate.consume(SEND, declined.approval.args_digest) is None
+    allowed = ask(gate, text="other")
+    gate.confirm(allowed.approval.id)
+    assert gate.confirm(allowed.approval.id) is None
+    assert gate.decline(allowed.approval.id, "declined") is None
 
 
 def test_a_pending_approval_cannot_be_consumed(gate: ConsentGate) -> None:
@@ -373,9 +319,21 @@ def test_a_pending_approval_cannot_be_consumed(gate: ConsentGate) -> None:
     assert gate.consume(SEND, prepared.approval.args_digest) is None
 
 
+# BR3.6, BR3.9, NFR3.3, NFR3.4 ----------------------------------------------------------------
+
+
+def test_consume_needs_the_same_tool_and_digest(gate: ConsentGate) -> None:
+    prepared = ask(gate)
+    gate.confirm(prepared.approval.id)
+    other = canonical_digest(SEND, send_args(text="changed"))
+    assert gate.consume(SEND, other) is None
+    assert gate.consume("tg_other_tool", prepared.approval.args_digest) is None
+    assert gate.consume(SEND, prepared.approval.args_digest) is not None
+
+
 def test_consume_returns_what_was_stored_at_check_time(gate: ConsentGate) -> None:
     prepared = ask(gate, chat=TEAM, text="the text", reply_to=3)
-    answer(gate, prepared)
+    gate.confirm(prepared.approval.id)
     used = gate.consume(SEND, prepared.approval.args_digest)
     assert used is not None
     assert (used.chat_id, used.content, used.reply_to, used.topic_id) == (
@@ -386,76 +344,126 @@ def test_consume_returns_what_was_stored_at_check_time(gate: ConsentGate) -> Non
     )
     assert (used.chat_name, used.chat_type) == ("Team", "supergroup")
     in_topic = ask(gate, chat=TEAM, text="in a topic", topic_id=4)
-    answer(gate, in_topic)
+    gate.confirm(in_topic.approval.id)
     used_in_topic = gate.consume(SEND, in_topic.approval.args_digest)
     assert used_in_topic is not None
     assert (used_in_topic.reply_to, used_in_topic.topic_id) == (None, 4)
 
 
-# BR3.7, BR3.8 --------------------------------------------------------------------------------
+# FR1.5, FR1.6.2: declines are remembered 60 s, each with its own reason --------------------------
 
 
-def test_a_pending_approval_expires_after_120_seconds(gate: ConsentGate, clock: FakeClock) -> None:
-    prepared = ask(gate)
-    clock.advance(120)
-    assert gate.sweep() == []
-    clock.advance(1)
-    expired = gate.sweep()
-    assert [(a.id, previous) for a, previous in expired] == [
-        (prepared.approval.id, ApprovalStatus.PENDING)
-    ]
-    assert prepared.approval.status is ApprovalStatus.EXPIRED
-    assert gate.sweep() == []
-
-
-def test_a_confirmed_approval_expires_unused(gate: ConsentGate, clock: FakeClock) -> None:
-    prepared = ask(gate)
-    answer(gate, prepared)
-    clock.advance(121)
-    assert gate.consume(SEND, prepared.approval.args_digest) is None
-    expired = gate.sweep()
-    assert [previous for _, previous in expired] == [ApprovalStatus.CONFIRMED]
-
-
-def test_a_declined_approval_never_runs_and_a_new_check_after_60_s_prepares_a_new_one(
-    gate: ConsentGate, clock: FakeClock
+@pytest.mark.parametrize(
+    ("outcome", "code", "message"),
+    [
+        ("declined", "declined", DECLINED_MESSAGE),
+        ("declined_all", "declined", DECLINED_ALL_MESSAGE),
+        ("timed_out", "timed_out", TIMED_OUT_MESSAGE),
+    ],
+)
+def test_a_decline_is_remembered_for_60_s_with_its_reason(
+    gate: ConsentGate, clock: FakeClock, outcome: Any, code: str, message: str
 ) -> None:
-    # U2 BR12.4 changes U1's rule: within 60 s of the Deny the same call is refused declined.
     prepared = ask(gate)
-    answer(gate, prepared, "Deny")
-    assert gate.consume(SEND, prepared.approval.args_digest) is None
-    args = send_args()
-    refused = gate.check(SEND, canonical_digest(SEND, args), send_fields(ALICE, args))
-    assert isinstance(refused, Refuse)
-    assert refused.code == "declined"
-    clock.advance(61)
-    again = ask(gate)
-    assert again.approval.id != prepared.approval.id
-    assert again.approval.status is ApprovalStatus.PENDING
-
-
-def test_an_expired_approval_is_replaced_by_a_new_one(gate: ConsentGate, clock: FakeClock) -> None:
-    prepared = ask(gate)
-    clock.advance(181)  # 120 s to answer, then 60 s of the remembered timeout (U2 BR12.4)
+    gate.decline(prepared.approval.id, outcome)
+    assert gate.open_count() == 0
+    remembered = gate.recent_outcome(prepared.approval.args_digest)
+    assert remembered is not None
+    assert remembered.outcome == outcome
+    assert remembered.approval_id == prepared.approval.id
+    clock.advance(60)
+    assert check(gate) == Refuse(code, message)
+    clock.advance(1)
     again = ask(gate)
     assert again.approval.id != prepared.approval.id
 
 
-# NFR11.8 --------------------------------------------------------------------------------------
+def test_the_deny_all_reason_is_the_one_the_person_was_promised() -> None:
+    assert DECLINED_ALL_MESSAGE == (
+        "too many open confirmations: the person declined all waiting writes"
+    )
 
 
-def test_the_store_holds_at_most_100_open_approvals(gate: ConsentGate, clock: FakeClock) -> None:
-    for number in range(MAX_OPEN_APPROVALS):
-        ask(gate, text=f"message {number}")
-    args = send_args(text="one too many")
-    fields = send_fields(ALICE, args)
-    refused = gate.check(SEND, canonical_digest(SEND, args), fields)
+def test_a_repeat_of_a_deny_all_call_gets_the_same_reason_again(gate: ConsentGate) -> None:
+    gate.decline(ask(gate).approval.id, "declined_all")
+    assert check(gate) == Refuse("declined", DECLINED_ALL_MESSAGE)
+    assert check(gate) == Refuse("declined", DECLINED_ALL_MESSAGE)
+    assert gate.open_count() == 0
+
+
+def test_a_deny_all_counts_like_a_deny_for_ask_again(gate: ConsentGate) -> None:
+    gate.decline(ask(gate).approval.id, "declined_all")
+    reopened = ask(gate, ask_again=True)
+    gate.decline(reopened.approval.id, "declined_all")
+    gate.decline(ask(gate, ask_again=True).approval.id, "declined")
+    refused = check(gate, ask_again=True)
     assert isinstance(refused, Refuse)
-    assert refused.code == "telegram_error"
-    assert "too many open confirmations" in refused.message
-    clock.advance(121)
-    assert isinstance(gate.check(SEND, canonical_digest(SEND, args), fields), Ask)
-    assert gate.open_count() == 1
+    assert "declined this action several times" in refused.message
+
+
+# FR1.6.4: a write dropped from the queue is not remembered ----------------------------------
+
+
+def test_a_withdrawn_approval_is_neither_remembered_nor_counted(gate: ConsentGate) -> None:
+    first = ask(gate)
+    gate.decline(first.approval.id, "declined")
+    reopened = ask(gate, ask_again=True)
+    gate.withdraw(reopened.approval.id)  # dropped: its caller left or ran out of time
+    assert gate.open_count() == 0
+    assert gate.recent_outcome(first.approval.args_digest) is None
+    assert gate.confirm(reopened.approval.id) is None
+    # Not remembered: the same call shows a dialog with no ask_again, twice in a row.
+    second = ask(gate)
+    gate.withdraw(second.approval.id)
+    third = ask(gate)
+    # Not counted: after a new Deny both reopenings of the 10 minutes are still there.
+    gate.decline(third.approval.id, "declined")
+    for _ in range(2):
+        gate.decline(ask(gate, ask_again=True).approval.id, "declined")
+    refused = check(gate, ask_again=True)
+    assert isinstance(refused, Refuse)
+    assert "several times" in refused.message
+
+
+# FR1.6.3: at most 10 open, and the cap refusal is not remembered ----------------------------
+
+
+def fill(gate: ConsentGate, count: int) -> list[Ask]:
+    return [ask(gate, text=f"message {number}") for number in range(count)]
+
+
+def test_at_most_ten_confirmations_are_open_at_once(gate: ConsentGate) -> None:
+    assert MAX_OPEN_APPROVALS == 10
+    opened = fill(gate, MAX_OPEN_APPROVALS)
+    refused = check(gate, text="one too many")
+    assert refused == Refuse("telegram_error", TOO_MANY_MESSAGE)
+    assert gate.open_count() == 10
+    gate.decline(opened[0].approval.id, "declined")
+    assert isinstance(check(gate, text="one too many"), Ask)
+
+
+def test_the_cap_refusal_is_not_remembered(gate: ConsentGate) -> None:
+    opened = fill(gate, MAX_OPEN_APPROVALS)
+    assert isinstance(check(gate, text="late"), Refuse)
+    assert gate.recent_outcome(canonical_digest(SEND, send_args(text="late"))) is None
+    gate.withdraw(opened[0].approval.id)
+    assert isinstance(check(gate, text="late"), Ask)
+
+
+def test_the_cap_refusal_does_not_use_up_an_ask_again(gate: ConsentGate) -> None:
+    gate.decline(ask(gate).approval.id, "declined")
+    opened = fill(gate, MAX_OPEN_APPROVALS)
+    for _ in range(3):
+        assert check(gate, ask_again=True) == Refuse("telegram_error", TOO_MANY_MESSAGE)
+    assert gate.drain_events() == []
+    assert check(gate) == Refuse("declined", DECLINED_MESSAGE)  # the Deny is still remembered
+    for approval in opened:
+        gate.withdraw(approval.approval.id)
+    first = ask(gate, ask_again=True)
+    gate.decline(first.approval.id, "declined")
+    second = ask(gate, ask_again=True)  # both reopenings are still there
+    gate.decline(second.approval.id, "declined")
+    assert isinstance(check(gate, ask_again=True), Refuse)
 
 
 def test_an_unknown_write_kind_is_refused_at_check(gate: ConsentGate) -> None:
@@ -480,3 +488,12 @@ def test_a_colliding_id_is_drawn_again(gate: ConsentGate, monkeypatch: pytest.Mo
     monkeypatch.setattr("telegram_mcp.consent._new_id", lambda: next(draws))
     second = ask(gate, text="another message").approval
     assert second.id == "bbbbbbbbbb"
+
+
+def test_logout_drops_every_open_approval_unremembered(gate: ConsentGate) -> None:
+    opened = fill(gate, 3)
+    dropped = gate.drop_open()
+    assert [a.id for a in dropped] == [o.approval.id for o in opened]
+    assert gate.open_count() == 0
+    assert all(gate.recent_outcome(o.approval.args_digest) is None for o in opened)
+    assert all(gate.confirm(o.approval.id) is None for o in opened)

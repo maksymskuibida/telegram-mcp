@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import os
 import statistics
+import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -13,7 +14,9 @@ from typing import Any
 
 import pytest
 
+from support import asking
 from support.brokers import make_broker, running_broker, save_fake_session, subprocess_brokers
+from support.dialogs import FakeDialog
 from support.rpc import RawClient
 from support.samples import ALICE
 from telegram_mcp.broker import jsonrpc
@@ -25,13 +28,16 @@ from telegram_mcp.broker.client import (
     spawn_broker,
 )
 from telegram_mcp.broker.lock import BrokerLock, LockState
-from telegram_mcp.broker.server import Broker, BrokerStartError
+from telegram_mcp.broker.server import Broker, BrokerStartError, default_dialog
 from telegram_mcp.gateway.fake import FakeGateway
 from telegram_mcp.paths import FixedPaths
 
 __all__ = ["subprocess_brokers"]
 
-FAST = Timeouts(hello=1, answer=1, check=1, call=0.3, start=0.5)
+REAL_DEFAULT_DIALOG = default_dialog
+"""Taken at import, before conftest's ``dialog`` fixture puts the stand-in in its place."""
+
+FAST = Timeouts(hello=1, answer=1, call=0.3, write=0.3, start=0.5)
 SEND = "tg_messages_send"
 
 
@@ -93,6 +99,35 @@ async def test_a_socket_left_by_a_dead_broker_is_not_taken_as_live(
             await broker.stop()
 
 
+@pytest.mark.parametrize(
+    ("fake_gateway_env", "home", "stand_in"),
+    [
+        (None, "/private/tmp/tgmtest", False),  # a stand-in only with the fake gateway
+        ("1", "/tmp/../Users/nobody", False),  # and only in a temporary home
+        ("1", "/private/tmp/tgmtest", True),
+    ],
+)
+def test_a_stand_in_dialog_needs_the_fake_gateway_in_a_temporary_home(
+    monkeypatch: pytest.MonkeyPatch, fake_gateway_env: str | None, home: str, stand_in: bool
+) -> None:
+    # A stand-in dialog that allows could send real messages; with the fake gateway it
+    # never reaches Telegram, so only then may a test script replace the window.
+    from telegram_mcp.broker.server import FAKE_GATEWAY_ENV, TEST_DIALOG_ENV
+    from telegram_mcp.confirm.dialog import WindowDialog
+
+    if fake_gateway_env is None:
+        monkeypatch.delenv(FAKE_GATEWAY_ENV, raising=False)
+    else:
+        monkeypatch.setenv(FAKE_GATEWAY_ENV, fake_gateway_env)
+    monkeypatch.setenv(TEST_DIALOG_ENV, "/private/tmp/tgmtest/helper.py")
+    dialog = REAL_DEFAULT_DIALOG(FixedPaths.from_home(Path(home)))
+    assert isinstance(dialog, WindowDialog)
+    if stand_in:
+        assert dialog.command == [sys.executable, "/private/tmp/tgmtest/helper.py"]
+    else:
+        assert dialog.command == [sys.executable, "-m", "telegram_mcp.confirm.window"]
+
+
 def test_the_fake_gateway_switch_needs_a_real_temporary_home(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -119,12 +154,14 @@ async def test_a_running_lock_makes_the_client_wait_for_the_socket(
         await broker.start()
 
     task = asyncio.create_task(finish_starting())
-    client = BrokerClient(paths, "approval-hook", spawn=never_spawn)
+    client = BrokerClient(paths, "mcp-server", client_name="claude-code", spawn=never_spawn)
     try:
-        assert await client.approval_check("tg_chats_list", {}) == {
-            "decision": "refuse",
-            "code": "no_session",
-            "message": "Not logged in: run `telegram-mcp login` in a terminal.",
+        assert await client.tool_call("tg_chats_list", {}) == {
+            "ok": False,
+            "error": {
+                "code": "no_session",
+                "message": "Not logged in: run `telegram-mcp login` in a terminal.",
+            },
         }
     finally:
         await task
@@ -141,7 +178,7 @@ async def test_a_login_in_progress_is_reported_and_nothing_starts(paths: FixedPa
         result = await client.tool_call(SEND, {"chat": 1, "text": "x"})
         assert result["error"]["code"] == "login_in_progress"
         with pytest.raises(BrokerUnavailable) as refused:
-            await client.approval_check(SEND, {})
+            await client.stop_broker()
         assert refused.value.code == "login_in_progress"
     finally:
         login.release()
@@ -149,10 +186,10 @@ async def test_a_login_in_progress_is_reported_and_nothing_starts(paths: FixedPa
 
 async def test_the_client_starts_a_broker_once_then_gives_up(paths: FixedPaths) -> None:
     spawned: list[int] = []
-    client = BrokerClient(paths, "approval-hook", spawn=lambda: spawned.append(1), timeouts=FAST)
+    client = BrokerClient(paths, "cli", spawn=lambda: spawned.append(1), timeouts=FAST)
     started = time.monotonic()
     with pytest.raises(BrokerUnavailable, match="did not start"):
-        await client.approval_check(SEND, {})
+        await client.stop_broker()
     assert spawned == [1]
     assert time.monotonic() - started < 2
 
@@ -213,14 +250,65 @@ async def test_callers_bound_their_waits(paths: FixedPaths, tool: str, code: str
         assert result["error"]["code"] == code
         assert time.monotonic() - started < 1
         with pytest.raises(RequestLost):
-            await client.approval_check(tool, {})
+            await client.stop_broker()
     finally:
         server.close()
         await client.close()
 
 
 def test_the_default_time_limits_match_the_contract() -> None:
-    assert Timeouts() == Timeouts(hello=5, answer=5, check=12, call=75, start=5)
+    # A write waits up to 120 s for the person's dialog, then runs like any other call.
+    assert Timeouts() == Timeouts(hello=5, answer=5, call=75, write=200, start=5)
+
+
+async def test_the_client_limit_is_told_to_the_broker_at_hello(paths: FixedPaths) -> None:
+    hellos: list[dict[str, Any]] = []
+    paths.data_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+    paths.secret.write_text("s" * 64)
+
+    async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        while line := await reader.readline():
+            request = jsonrpc.parse_request(line)
+            if request.method == "hello":
+                hellos.append(request.params)
+            writer.write(jsonrpc.result_message(request.id, {"pid": 1, "ok": True}))
+
+    server = await asyncio.start_unix_server(serve, path=str(paths.socket))
+    try:
+        for limit in (None, 90_000):
+            client = BrokerClient(paths, "mcp-server", spawn=never_spawn, client_limit_ms=limit)
+            await client.stop_broker()
+            await client.close()
+    finally:
+        server.close()
+    assert "client_limit_ms" not in hellos[0]
+    assert hellos[1]["client_limit_ms"] == 90_000
+
+
+async def test_a_cancelled_write_closes_its_dialog_and_the_next_call_reconnects(
+    paths: FixedPaths, fake_gateway: FakeGateway, dialog: FakeDialog
+) -> None:
+    # FR1.6.4: the AI client gave up on the call; its dialog closes and nothing is sent.
+    save_fake_session()
+    async with running_broker(paths, fake_gateway) as broker:
+        client = BrokerClient(paths, "mcp-server", client_name="claude-code", spawn=never_spawn)
+        dialog.then("manual")
+        call = asyncio.ensure_future(client.tool_call(SEND, {"chat": ALICE.id, "text": "x"}))
+        for _ in range(400):
+            if dialog.opened:
+                break
+            await asyncio.sleep(0.005)
+        call.cancel()
+        for _ in range(400):
+            if dialog.last.closed and broker.gate.open_count() == 0:
+                break
+            await asyncio.sleep(0.005)
+        assert dialog.last.closed
+        assert broker.session_count() == 0
+        dialog.last.respond("allow")  # too late
+        assert (await client.tool_call("tg_chats_list", {}))["ok"] is True
+        assert fake_gateway.sent == []
+        await client.close()
 
 
 async def test_a_kept_connection_reconnects_after_the_broker_restarts(
@@ -237,37 +325,21 @@ async def test_a_kept_connection_reconnects_after_the_broker_restarts(
         await client.close()
 
 
-async def test_a_pick_is_recorded_while_a_send_waits_on_telegram(
-    paths: FixedPaths, fake_gateway: FakeGateway
+async def test_a_dialog_opens_and_is_answered_while_a_send_waits_on_telegram(
+    paths: FixedPaths, fake_gateway: FakeGateway, dialog: FakeDialog
 ) -> None:
-    """NFR11.9: approval.answer on one connection completes while tool.call waits."""
+    """NFR11.9: a second write's dialog is shown and answered while the first send waits."""
     save_fake_session()
     async with running_broker(paths, fake_gateway):
-        hook = await RawClient.connect(paths, client="approval-hook", client_name=None)
-
-        async def confirm(text: str) -> dict[str, Any]:
-            args = {"chat": ALICE.id, "text": text}
-            asked = await hook.result("approval.check", {"tool": SEND, "args": args})
-            answered = await hook.result(
-                "approval.answer",
-                {
-                    "question": asked["question"],
-                    "options": ["Allow", "Deny"],
-                    "option_descriptions": ["Send it", "Do not send"],
-                    "multi_select": False,
-                    "pick": "Allow",
-                },
-            )
-            assert answered == {"outcome": "confirmed"}
-            return args
-
-        first = await confirm("first")
         fake_gateway.script("send_text", hang=True)
+        dialog.then("allow")
         server = await RawClient.connect(paths)
+        first = {"chat": ALICE.id, "text": "first"}
         waiting = asyncio.create_task(server.call("tool.call", {"tool": SEND, "args": first}))
         await asyncio.sleep(0.05)
         started = time.monotonic()
-        await confirm("second")
+        asked = await asking.ask(paths, SEND, {"chat": ALICE.id, "text": "second"})
+        assert asking.press(asked) == "confirmed"
         assert time.monotonic() - started < 1
         assert not waiting.done()
         waiting.cancel()

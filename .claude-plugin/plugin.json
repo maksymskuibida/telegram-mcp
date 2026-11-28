@@ -1,7 +1,7 @@
 {
   "name": "telegram-mcp",
-  "version": "0.1.0",
-  "description": "Use your own Telegram account from Claude Code. Reading is free; every message sent asks you first in a question box.",
+  "version": "0.2.0",
+  "description": "Use your own Telegram account from Claude Code. Reading is free; every action that changes anything is confirmed by you in a dialog on your Mac.",
   "author": { "name": "maksymskuibida" },
   "homepage": "https://github.com/maksymskuibida/telegram-mcp",
   "repository": "https://github.com/maksymskuibida/telegram-mcp",

@@ -21,7 +21,8 @@ from typing import Any
 
 import pytest
 
-from support.catalog import call, confirm, confirmed_run, log_entries, put_file
+from support.catalog import Person, call, confirmed_run, log_entries, put_file
+from support.dialogs import FakeDialog
 from support.rpc import RawClient
 from support.samples import ALICE, FAMILY
 from support.transfers import CANCEL, ManualClock, drive, settle, transfer
@@ -61,10 +62,10 @@ def final(broker: Broker, transfer_id: str) -> Callable[[], bool]:
 
 
 async def start_send(
-    approval_hook: RawClient, claude: RawClient, paths: FixedPaths, data: bytes = CONTENT
+    person: Person, claude: RawClient, paths: FixedPaths, data: bytes = CONTENT
 ) -> tuple[dict[str, Any], Path]:
     path = put_file(paths, "report.pdf", data)
-    done = await confirmed_run(approval_hook, claude, SEND, {"chat": ALICE.id, "path": str(path)})
+    done = await confirmed_run(person, claude, SEND, {"chat": ALICE.id, "path": str(path)})
     assert done["ok"], done
     return done["data"], path
 
@@ -73,7 +74,7 @@ async def start_send(
 
 
 async def test_an_allowed_send_returns_a_transfer_at_once_and_sends_after_the_last_part(
-    approval_hook: RawClient,
+    person: Person,
     claude: RawClient,
     small_parts: Broker,
     world: FakeGateway,
@@ -81,7 +82,7 @@ async def test_an_allowed_send_returns_a_transfer_at_once_and_sends_after_the_la
     clock: ManualClock,
 ) -> None:
     world.script("upload_part", delay=5, part=1)
-    accepted, path = await start_send(approval_hook, claude, paths)
+    accepted, path = await start_send(person, claude, paths)
     assert accepted["transfer_id"].startswith("tr_")
     assert (accepted["direction"], accepted["tool"], accepted["chat_id"]) == (
         "upload",
@@ -105,17 +106,20 @@ async def test_an_allowed_send_returns_a_transfer_at_once_and_sends_after_the_la
     assert len(world.final_requests()) == 1
 
 
-async def test_a_send_after_the_transfer_is_accepted_needs_a_new_question(
-    approval_hook: RawClient,
+async def test_a_send_after_the_transfer_is_accepted_needs_a_new_dialog(
+    person: Person,
     claude: RawClient,
     small_parts: Broker,
     world: FakeGateway,
     paths: FixedPaths,
     clock: ManualClock,
+    dialog: FakeDialog,
 ) -> None:
-    accepted, path = await start_send(approval_hook, claude, paths)
+    # FR1.8: one dialog for the call; the transfer then runs on with no further dialog.
+    accepted, path = await start_send(person, claude, paths)
     again = await call(claude, SEND, {"chat": ALICE.id, "path": str(path)})
-    assert again["error"]["code"] == "needs_confirmation"  # the approval was used once
+    assert again["error"]["code"] == "declined"  # its own dialog, which the stand-in denies
+    assert len(dialog.opened) == 2
     await drive(clock, final(small_parts, accepted["transfer_id"]))
     assert len(world.final_requests()) == 1
 
@@ -124,7 +128,7 @@ async def test_a_send_after_the_transfer_is_accepted_needs_a_new_question(
 
 
 async def test_an_upload_that_stops_moving_ends_stalled_and_sends_nothing(
-    approval_hook: RawClient,
+    person: Person,
     claude: RawClient,
     small_parts: Broker,
     world: FakeGateway,
@@ -132,7 +136,7 @@ async def test_an_upload_that_stops_moving_ends_stalled_and_sends_nothing(
     clock: ManualClock,
 ) -> None:
     world.script("upload_part", hang=True, times=None, part=1)
-    accepted, _ = await start_send(approval_hook, claude, paths)
+    accepted, _ = await start_send(person, claude, paths)
     moved = await drive(clock, final(small_parts, accepted["transfer_id"]))
     record = await transfer(claude, accepted["transfer_id"])
     assert (record["state"], record["code"]) == ("failed", "stalled")
@@ -143,14 +147,14 @@ async def test_an_upload_that_stops_moving_ends_stalled_and_sends_nothing(
 
 
 async def test_a_cancelled_upload_sends_nothing(
-    approval_hook: RawClient,
+    person: Person,
     claude: RawClient,
     small_parts: Broker,
     world: FakeGateway,
     paths: FixedPaths,
 ) -> None:
     world.script("upload_part", hang=True, times=None, part=1)
-    accepted, _ = await start_send(approval_hook, claude, paths)
+    accepted, _ = await start_send(person, claude, paths)
     await settle()
     cancelled = await call(claude, CANCEL, {"transfer_id": accepted["transfer_id"]})
     assert cancelled["ok"], cancelled
@@ -162,7 +166,7 @@ async def test_a_cancelled_upload_sends_nothing(
 
 
 async def test_a_long_flood_wait_ends_the_upload_and_sends_nothing(
-    approval_hook: RawClient,
+    person: Person,
     claude: RawClient,
     small_parts: Broker,
     world: FakeGateway,
@@ -170,7 +174,7 @@ async def test_a_long_flood_wait_ends_the_upload_and_sends_nothing(
     clock: ManualClock,
 ) -> None:
     world.script("upload_part", error=FloodWait(120), part=1)
-    accepted, _ = await start_send(approval_hook, claude, paths)
+    accepted, _ = await start_send(person, claude, paths)
     await drive(clock, final(small_parts, accepted["transfer_id"]))
     record = await transfer(claude, accepted["transfer_id"])
     assert (record["state"], record["code"], record["retry_after"]) == (
@@ -183,7 +187,7 @@ async def test_a_long_flood_wait_ends_the_upload_and_sends_nothing(
 
 
 async def test_a_refused_part_ends_the_upload_and_sends_nothing(
-    approval_hook: RawClient,
+    person: Person,
     claude: RawClient,
     small_parts: Broker,
     world: FakeGateway,
@@ -191,7 +195,7 @@ async def test_a_refused_part_ends_the_upload_and_sends_nothing(
     clock: ManualClock,
 ) -> None:
     world.script("upload_part", error=TelegramError("FILE_PART_INVALID"), part=2)
-    accepted, _ = await start_send(approval_hook, claude, paths)
+    accepted, _ = await start_send(person, claude, paths)
     await drive(clock, final(small_parts, accepted["transfer_id"]))
     record = await transfer(claude, accepted["transfer_id"])
     assert (record["state"], record["code"]) == ("failed", "telegram_error")
@@ -200,14 +204,14 @@ async def test_a_refused_part_ends_the_upload_and_sends_nothing(
 
 
 async def test_a_broker_stop_ends_the_upload_and_sends_nothing(
-    approval_hook: RawClient,
+    person: Person,
     claude: RawClient,
     small_parts: Broker,
     world: FakeGateway,
     paths: FixedPaths,
 ) -> None:
     world.script("upload_part", hang=True, times=None, part=1)
-    accepted, _ = await start_send(approval_hook, claude, paths)
+    accepted, _ = await start_send(person, claude, paths)
     await settle()
     await small_parts.stop()
     found = small_parts.transfers.find(accepted["transfer_id"])
@@ -220,14 +224,14 @@ async def test_a_broker_stop_ends_the_upload_and_sends_nothing(
 
 
 async def test_a_logout_ends_the_upload_and_sends_nothing(
-    approval_hook: RawClient,
+    person: Person,
     claude: RawClient,
     small_parts: Broker,
     world: FakeGateway,
     paths: FixedPaths,
 ) -> None:
     world.script("upload_part", hang=True, times=None, part=1)
-    accepted, _ = await start_send(approval_hook, claude, paths)
+    accepted, _ = await start_send(person, claude, paths)
     await settle()
     cli = await RawClient.connect(paths, client="cli", client_name=None)
     try:
@@ -255,7 +259,7 @@ def change(path: Path, how: str) -> None:
 
 @pytest.mark.parametrize("how", ["appended", "touched", "replaced"])
 async def test_a_file_changed_during_the_upload_is_not_sent(
-    approval_hook: RawClient,
+    person: Person,
     claude: RawClient,
     small_parts: Broker,
     world: FakeGateway,
@@ -264,7 +268,7 @@ async def test_a_file_changed_during_the_upload_is_not_sent(
     how: str,
 ) -> None:
     world.script("upload_part", delay=5, part=1)
-    accepted, path = await start_send(approval_hook, claude, paths)
+    accepted, path = await start_send(person, claude, paths)
     await settle()
     change(path, how)
     await drive(clock, final(small_parts, accepted["transfer_id"]))
@@ -278,7 +282,7 @@ async def test_a_file_changed_during_the_upload_is_not_sent(
 
 
 async def test_a_final_request_that_hangs_ends_unknown_and_is_never_made_again(
-    approval_hook: RawClient,
+    person: Person,
     claude: RawClient,
     small_parts: Broker,
     world: FakeGateway,
@@ -286,7 +290,7 @@ async def test_a_final_request_that_hangs_ends_unknown_and_is_never_made_again(
     clock: ManualClock,
 ) -> None:
     world.script("send_uploaded_file", hang=True)
-    accepted, _ = await start_send(approval_hook, claude, paths)
+    accepted, _ = await start_send(person, claude, paths)
     tid = accepted["transfer_id"]
     await drive(clock, lambda: state_of(small_parts, tid) == "sending")
     moved = await drive(clock, final(small_parts, tid))
@@ -300,7 +304,7 @@ async def test_a_final_request_that_hangs_ends_unknown_and_is_never_made_again(
 
 
 async def test_a_final_request_whose_connection_drops_ends_unknown(
-    approval_hook: RawClient,
+    person: Person,
     claude: RawClient,
     small_parts: Broker,
     world: FakeGateway,
@@ -308,7 +312,7 @@ async def test_a_final_request_whose_connection_drops_ends_unknown(
     clock: ManualClock,
 ) -> None:
     world.script("send_uploaded_file", drop_after_send=True)
-    accepted, _ = await start_send(approval_hook, claude, paths)
+    accepted, _ = await start_send(person, claude, paths)
     await drive(clock, final(small_parts, accepted["transfer_id"]))
     record = await transfer(claude, accepted["transfer_id"])
     assert record["state"] == "unknown"
@@ -316,7 +320,7 @@ async def test_a_final_request_whose_connection_drops_ends_unknown(
 
 
 async def test_a_final_request_telegram_refuses_ends_failed_with_its_reason(
-    approval_hook: RawClient,
+    person: Person,
     claude: RawClient,
     small_parts: Broker,
     world: FakeGateway,
@@ -324,7 +328,7 @@ async def test_a_final_request_telegram_refuses_ends_failed_with_its_reason(
     clock: ManualClock,
 ) -> None:
     world.script("send_uploaded_file", error=TelegramError("CHAT_WRITE_FORBIDDEN"))
-    accepted, _ = await start_send(approval_hook, claude, paths)
+    accepted, _ = await start_send(person, claude, paths)
     await drive(clock, final(small_parts, accepted["transfer_id"]))
     record = await transfer(claude, accepted["transfer_id"])
     assert (record["state"], record["code"]) == ("failed", "telegram_error")
@@ -332,13 +336,13 @@ async def test_a_final_request_telegram_refuses_ends_failed_with_its_reason(
     assert len(world.final_requests()) == 1
 
 
-async def test_a_full_queue_refuses_the_send_and_keeps_its_approval(
-    approval_hook: RawClient,
+async def test_a_full_queue_refuses_the_send_before_the_person_is_asked(
     claude: RawClient,
     small_parts: Broker,
     world: FakeGateway,
     paths: FixedPaths,
     clock: ManualClock,
+    dialog: FakeDialog,
 ) -> None:
     world.script("download_part", hang=True, times=None)
     media = world.add_message(ALICE.id, "clip", media="video", content=b"v" * 8)
@@ -348,13 +352,14 @@ async def test_a_full_queue_refuses_the_send_and_keeps_its_approval(
     assert all(s["ok"] for s in started), started[-1]
     path = put_file(paths, "report.pdf", CONTENT)
     args = {"chat": ALICE.id, "path": str(path)}
-    await confirm(approval_hook, SEND, args)
     refused = await call(claude, SEND, args)
     assert refused["error"]["code"] == "telegram_error"
     assert "too many file transfers" in refused["error"]["message"].lower()
+    assert dialog.opened == []  # nothing to answer while it cannot start
     waiting = started[-1]["data"]["transfer_id"]
     assert (await call(claude, CANCEL, {"transfer_id": waiting}))["ok"]
-    accepted = await call(claude, SEND, args)  # the same approval, still confirmed
+    dialog.then("allow")
+    accepted = await call(claude, SEND, args)
     assert accepted["ok"], accepted
     assert accepted["data"]["direction"] == "upload"
 
@@ -363,7 +368,7 @@ async def test_a_full_queue_refuses_the_send_and_keeps_its_approval(
 
 
 async def test_a_chat_photo_change_edits_the_title_at_once_and_the_photo_after_its_parts(
-    approval_hook: RawClient,
+    person: Person,
     claude: RawClient,
     small_parts: Broker,
     world: FakeGateway,
@@ -373,7 +378,7 @@ async def test_a_chat_photo_change_edits_the_title_at_once_and_the_photo_after_i
     world.script("upload_part", delay=5, part=1)
     photo = put_file(paths, "logo.jpg", CONTENT)
     args = {"chat": FAMILY.id, "title": "Family 2", "photo_path": str(photo)}
-    done = await confirmed_run(approval_hook, claude, CHATS_EDIT, args)
+    done = await confirmed_run(person, claude, CHATS_EDIT, args)
     assert done["ok"], done
     assert done["data"]["changed"] == ["title"]
     tid = done["data"]["photo_transfer_id"]
@@ -387,7 +392,7 @@ async def test_a_chat_photo_change_edits_the_title_at_once_and_the_photo_after_i
 
 
 async def test_a_profile_photo_is_set_only_after_its_parts(
-    approval_hook: RawClient,
+    person: Person,
     claude: RawClient,
     small_parts: Broker,
     world: FakeGateway,
@@ -397,7 +402,7 @@ async def test_a_profile_photo_is_set_only_after_its_parts(
     world.script("upload_part", hang=True, times=None, part=1)
     photo = put_file(paths, "me.jpg", CONTENT)
     done = await confirmed_run(
-        approval_hook, claude, PROFILE_EDIT, {"bio": "hi", "photo_path": str(photo)}
+        person, claude, PROFILE_EDIT, {"bio": "hi", "photo_path": str(photo)}
     )
     assert done["ok"], done
     assert done["data"]["changed"] == ["bio"]

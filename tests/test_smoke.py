@@ -6,7 +6,7 @@ import telegram_mcp
 
 
 def test_package_imports_and_has_a_version() -> None:
-    assert telegram_mcp.__version__ == "0.1.0"
+    assert telegram_mcp.__version__ == "0.2.0"
 
 
 def test_home_is_short_and_private_to_the_test(home: Path) -> None:

@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from support.brokers import FakeClock
-from support.catalog import call, check, confirm, outbox, put_file, question_text
+from support.catalog import Person, answer, call, check, outbox, put_file, question_text
 from support.rpc import RawClient
 from support.samples import ALICE
 from telegram_mcp.broker.server import Broker
@@ -264,24 +264,25 @@ def test_file_records_live_180_seconds_and_at_most_100(paths: FixedPaths) -> Non
 # Through the broker --------------------------------------------------------------------------
 
 
-async def test_a_file_changed_after_the_allow_is_not_uploaded(
-    approval_hook: RawClient, claude: RawClient, world: FakeGateway, paths: FixedPaths
+async def test_a_file_changed_while_its_dialog_is_open_is_not_uploaded(
+    person: Person, claude: RawClient, world: FakeGateway, paths: FixedPaths
 ) -> None:
     path = put_file(paths, "report.pdf", b"report")
     args = {"chat": ALICE.id, "path": str(path)}
-    asked = await confirm(approval_hook, SEND, args)
+    asked = await check(person, SEND, args)
     assert f"File: {path}" in question_text(asked)
     changed(paths, "grown")
+    await answer(person, asked)
     done = await call(claude, SEND, args)
     assert done["error"]["code"] == "not_allowed"
     assert world.sent_files == []
     assert "upload_part" not in world.call_names()  # no transfer was accepted
     again = await call(claude, SEND, args)
-    assert again["error"]["code"] == "needs_confirmation"  # the approval was used
+    assert again["error"]["code"] == "declined"  # the Allow was used: a new dialog, denied
 
 
 async def test_a_send_with_no_file_record_uploads_nothing(
-    approval_hook: RawClient,
+    person: Person,
     claude: RawClient,
     broker: Broker,
     world: FakeGateway,
@@ -289,10 +290,11 @@ async def test_a_send_with_no_file_record_uploads_nothing(
 ) -> None:
     path = put_file(paths, "report.pdf", b"report")
     args = {"chat": ALICE.id, "path": str(path)}
-    await confirm(approval_hook, SEND, args)
+    asked = await check(person, SEND, args)
     files = broker.registry.files
     assert files is not None
     files.clear()
+    await answer(person, asked)
     done = await call(claude, SEND, args)
     assert done["error"]["code"] == "not_allowed"
     assert "ask again" in done["error"]["message"]
@@ -300,8 +302,8 @@ async def test_a_send_with_no_file_record_uploads_nothing(
 
 
 async def test_a_refused_path_prepares_no_question(
-    approval_hook: RawClient, broker: Broker, paths: FixedPaths
+    person: Person, broker: Broker, paths: FixedPaths
 ) -> None:
-    refusal = await check(approval_hook, SEND, {"chat": ALICE.id, "path": "/etc/hosts"})
+    refusal = await check(person, SEND, {"chat": ALICE.id, "path": "/etc/hosts"})
     assert (refusal["decision"], refusal["code"]) == ("refuse", "not_allowed")
     assert broker.gate.open_count() == 0
