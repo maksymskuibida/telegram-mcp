@@ -1,6 +1,6 @@
-"""Two Claude Code sessions sharing one broker and one Telegram connection: reads beside
-writes, the read places, several clients at once, a whole and ordered log, and the timers'
-cost on the event loop."""
+"""Two Claude Code sessions sharing one broker and one Telegram connection: reads and dialogs
+beside writes, the read places, several clients at once, a whole and ordered log, and the
+timers' cost on the event loop."""
 
 from __future__ import annotations
 
@@ -12,10 +12,12 @@ from pathlib import Path
 
 import pytest
 
+from support import asking
 from support.brokers import FakeClock, broker_starter, save_fake_session, wait_until
+from support.dialogs import FakeDialog
 from support.rpc import RawClient
 from support.samples import ALICE
-from support.writes import DESCRIPTIONS, SEND, check, confirm, hook, list_chats, send
+from support.writes import SEND, confirm, list_chats, send, send_args
 from telegram_mcp.broker.client import BrokerClient
 from telegram_mcp.broker.server import Broker
 from telegram_mcp.gateway.fake import FakeGateway
@@ -50,26 +52,26 @@ def session(paths: FixedPaths) -> BrokerClient:
 
 
 async def hanging_send(paths: FixedPaths, fake: FakeGateway, text: str) -> asyncio.Task[object]:
-    await confirm(paths, text)
     fake.script("send_text", hang=True)
+    await confirm(paths, text)
     sender = await RawClient.connect(paths)
     task: asyncio.Task[object] = asyncio.create_task(send(sender, text, 30))
     await wait_until(lambda: "send_text" in fake.call_names())
     return task
 
 
-# Part 1: reads and checks never wait for a write ---------------------------------------------
+# Part 1: reads and dialogs never wait for a write --------------------------------------------
 
 
-async def test_a_read_and_a_check_finish_on_time_while_a_send_hangs(
+async def test_a_read_and_a_new_dialog_come_on_time_while_a_send_hangs(
     start_broker: Callable[..., Awaitable[Broker]], paths: FixedPaths, fake_gateway: FakeGateway
 ) -> None:
     await start_broker()
     sending = await hanging_send(paths, fake_gateway, "hanging")
-    reader, approval_hook = await RawClient.connect(paths), await hook(paths)
+    reader = await RawClient.connect(paths)
     started = time.monotonic()
     assert (await list_chats(reader))["ok"] is True
-    assert (await check(approval_hook, "another message"))["decision"] == "ask"
+    assert (await asking.ask(paths, SEND, send_args("another message")))["decision"] == "ask"
     assert time.monotonic() - started < 0.5
     assert not sending.done()
     sending.cancel()
@@ -78,23 +80,14 @@ async def test_a_read_and_a_check_finish_on_time_while_a_send_hangs(
 async def test_an_answer_and_status_are_not_held_by_a_hanging_send(
     start_broker: Callable[..., Awaitable[Broker]], paths: FixedPaths, fake_gateway: FakeGateway
 ) -> None:
-    await start_broker()
+    broker = await start_broker()
     sending = await hanging_send(paths, fake_gateway, "hanging")
-    approval_hook = await hook(paths)
-    asked = await check(approval_hook, "second")
+    asked = await asking.ask(paths, SEND, send_args("second"))
     started = time.monotonic()
-    answered = await approval_hook.result(
-        "approval.answer",
-        {
-            "question": asked["question"],
-            "options": ["Allow", "Deny"],
-            "option_descriptions": DESCRIPTIONS,
-            "multi_select": False,
-            "pick": "Allow",
-        },
-    )
+    answered = asking.press(asked)
+    await wait_until(lambda: broker.writes.waiting == 1)  # allowed, now behind the hanging send
     status = await (await RawClient.connect(paths, client="cli")).result("broker.status")
-    assert answered == {"outcome": "confirmed"}
+    assert answered == "confirmed"
     assert status["logged_in"] is True
     assert time.monotonic() - started < 0.5
     sending.cancel()
@@ -154,10 +147,13 @@ async def test_two_sessions_list_chats_at_once_over_one_connect(
 
 
 async def test_one_session_sends_while_the_other_reads(
-    start_broker: Callable[..., Awaitable[Broker]], paths: FixedPaths, fake_gateway: FakeGateway
+    start_broker: Callable[..., Awaitable[Broker]],
+    paths: FixedPaths,
+    fake_gateway: FakeGateway,
+    dialog: FakeDialog,
 ) -> None:
     await start_broker()
-    await confirm(paths, "from the terminal")
+    dialog.then("allow")
     terminal, desktop = session(paths), session(paths)
     fake_gateway.script("send_text", delay=0.5)
     try:
@@ -175,28 +171,30 @@ async def test_one_session_sends_while_the_other_reads(
 
 
 async def test_eight_clients_with_mixed_calls_are_each_served(
-    start_broker: Callable[..., Awaitable[Broker]], paths: FixedPaths, fake_gateway: FakeGateway
+    start_broker: Callable[..., Awaitable[Broker]],
+    paths: FixedPaths,
+    fake_gateway: FakeGateway,
+    dialog: FakeDialog,
 ) -> None:
     broker = await start_broker()
-    sessions = [await RawClient.connect(paths) for _ in range(5)]
-    hooks = [await hook(paths) for _ in range(2)]
+    sessions = [await RawClient.connect(paths) for _ in range(7)]
     status_client = await RawClient.connect(paths, client="cli")
-    await confirm(paths, "mixed send")
+    dialog.default = "allow"
     calls = [
         list_chats(sessions[0]),
         list_chats(sessions[1]),
         list_chats(sessions[2]),
         send(sessions[3], "mixed send"),
         list_chats(sessions[4]),
-        check(hooks[0], "mixed one"),
-        check(hooks[1], "mixed two"),
+        send(sessions[5], "mixed one"),
+        send(sessions[6], "mixed two"),
         status_client.result("broker.status"),
     ]
     results = await asyncio.gather(*calls)
-    assert all(result["ok"] for result in results[:5])
-    assert [result["decision"] for result in results[5:7]] == ["ask", "ask"]
-    assert results[7]["clients"] == 5
-    assert broker.session_count() == 5
+    assert all(result["ok"] for result in results[:7])
+    assert len(dialog.opened) == 3  # one dialog per write, one after another
+    assert results[7]["clients"] == 7
+    assert broker.session_count() == 7
     assert fake_gateway.call_names().count("connect") == 1
 
 
@@ -224,8 +222,9 @@ async def test_the_timers_never_hold_the_event_loop_for_50_ms(
     start_broker: Callable[..., Awaitable[Broker]], paths: FixedPaths, clock: FakeClock
 ) -> None:
     broker = await start_broker()
+    client = await RawClient.connect(paths)
     for text in ("x", "y"):
-        await check(await hook(paths), text)
+        await send(client, text)  # denied: two remembered outcomes for the sweep
     clock.advance(3600)
     for step in (broker.sweep_expired, broker.rotate_secret_if_due, broker.writes.drop_overdue):
         started = time.perf_counter()

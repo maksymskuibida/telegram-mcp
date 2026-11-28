@@ -3,20 +3,22 @@
 telegram-mcp lets Claude Code use the person's own Telegram account. Reading is free. Every
 action that changes anything (sending, editing, deleting, forwarding, reacting, pinning,
 creating, joining, leaving and editing chats, invite links, admin rights, the profile, file
-sends) and every marking as read runs only after the person has picked **Allow** in Claude
-Code's question box, and each Allow runs exactly one action.
+sends) and every marking as read runs only after the person has pressed **Allow** in a
+confirmation dialog that the tool's own background process shows on the Mac, inside the tool
+call, and each Allow runs exactly one action.
 
-Everything runs locally on one Mac, in one Python package.
+Everything runs locally on one Mac, in one Python package. The plugin registers an MCP server
+and nothing else: it has no hooks, so none of Claude's own tool calls start any of its code.
 
 ## Components
 
 ```mermaid
 flowchart LR
     CC[Claude Code] -- MCP over stdio --> S[MCP server<br/>telegram-mcp serve]
-    CC -- PreToolUse / PostToolUse --> H[Approval hook<br/>hooks/run → telegram-mcp hook]
-    CC -- PreToolUse on Claude's own tools --> GH[Guard hook<br/>hooks/run → telegram-mcp hook guard]
     S -- JSON-RPC over Unix socket --> B[Broker<br/>telegram-mcp broker]
-    H -- JSON-RPC over Unix socket --> B
+    B -- one dialog at a time --> Q[Confirmation queue]
+    Q -- JSON lines over stdin/stdout --> W[Dialog helper<br/>python -m telegram_mcp.confirm.window]
+    W -- Allow / Deny / Deny all --> P((the person))
     L[Login<br/>telegram-mcp login] -- stops the broker, holds the lock --> B
     C[Logout and status<br/>telegram-mcp logout / status] -- JSON-RPC as client cli --> B
     R[Log reader<br/>telegram-mcp log] -- reads, never writes --> A
@@ -26,29 +28,30 @@ flowchart LR
     L --> K
 ```
 
-Text version: Claude Code starts the MCP server over standard input and output, and runs the
-approval hook before the send tool and after every question box. Both talk to one background
-broker over a private Unix socket. The broker alone holds the Telegram connection, the
-approvals and the activity log. Login runs in a terminal, stops the broker, and writes the
-session to the Keychain. The guard hook runs before Claude's own shell, file, search, fetch and
-subagent calls and talks to nothing. Logout and status also run in a terminal and go through the
-broker like any other client. The log command reads the log files directly and touches nothing
-else.
+Text version: Claude Code starts the MCP server over standard input and output. It talks to one
+background broker over a private Unix socket. The broker alone holds the Telegram connection,
+the approvals, the confirmation queue and the activity log. For a write, the broker shows the
+person a native macOS dialog through a small helper process, waits for the answer inside the
+same call, and runs the write only after an Allow. Login runs in a terminal, stops the broker,
+and writes the session to the Keychain. Logout and status also run in a terminal and go through
+the broker like any other client. The log command reads the log files directly and touches
+nothing else.
 
 | Component | Module | What it does |
 |---|---|---|
-| MCP server | `mcp_server.py` | Lists the tools, forwards each call to the broker on one kept connection, returns results as text JSON or as a tool error. Refuses every write for a client that is not Claude Code, before the broker is contacted. |
-| Approval hook | `hooks.py`, `hooks/run` | `approval-pre` turns the broker's approval check into Claude Code's permission decision. `approval-post` relays the person's pick from the question box. |
-| Guard hook | `guard/`, `hooks/run` | Runs before Claude's own shell, file, search, fetch and subagent calls and refuses the ones that reach the data folder, the Keychain items or the tool's own commands (below). Talks to nothing. |
-| Broker | `broker/server.py` | The one process with the Telegram connection. Runs every check in a fixed order (below), holds the approvals in memory, writes the activity log. |
+| MCP server | `mcp_server.py` | Lists the tools, forwards each call to the broker on one kept connection, returns results as text JSON or as a tool error. Tells the broker the AI client's tool-call limit (`MCP_TOOL_TIMEOUT`). Refuses every write for a client that is not Claude Code, before the broker is contacted. |
+| Broker | `broker/server.py` | The one process with the Telegram connection. Runs every check in a fixed order (below), asks the person in its own dialog, holds the approvals in memory, writes the activity log. |
+| Confirmation queue | `confirm/queue.py` | One dialog at a time, in arrival order, at most ten open; the live waiting count, Deny all, the 120 s limit and dropping what the caller can no longer receive (below). |
+| Dialog boundary | `confirm/dialog.py` | `WindowDialog`: starts the dialog helper for each dialog and speaks JSON lines with it. |
+| Dialog helper | `confirm/window.py`, `confirm/appkit.py` | The window itself: a floating AppKit panel with Allow, Deny (the default) and Deny all. `window.py` is the protocol loop; `appkit.py` is the thin AppKit adapter, imported only in the helper process. |
 | Telegram link | `broker/link.py` | The broker's one Telegram connection: one shared connect, back-off after failures. |
 | Scheduler | `broker/scheduler.py` | The write line (one send at a time, in order) and the read places. |
 | Transfer queue | `broker/transfers.py` | File uploads and downloads in the background: one each way at a time, 20 waiting, parts of 512 KB, stopped only after 60 s with no progress (below). |
 | Broker secret | `broker/secret.py` | Writes the secret file whole and swaps it in one step. |
 | Broker client | `broker/client.py` | How the other processes reach the broker: connects, starts a broker when none runs, retries once only when the request was never written. |
 | Lock | `broker/lock.py` | Makes sure at most one broker (or one login) runs. |
-| ConsentGate | `consent.py` | Decides which actions need confirmation, prepares the exact question, matches the pick, lets each confirmed approval run once, and remembers a Deny or a timeout for 60 s. |
-| Question text | `prompts.py` | The closed table of action kinds and the one renderer that turns typed fields into a question and its two descriptions. |
+| ConsentGate | `consent.py` | Decides which actions need confirmation, prepares the approval with the exact text, takes the person's answer from the broker's dialog (`confirm`, `decline`, `withdraw`), lets each confirmed approval run once, remembers a Deny, a Deny all or a timeout for 60 s, and caps open approvals at ten. |
+| Confirmation text | `prompts.py` | The closed table of action kinds and the renderers that turn typed fields into the logged question (`render_question`) and the dialog's title and lines (`render_dialog`). |
 | Action registry | `actions.py` | What the broker runs for each tool: validation, the describer that fills a question's fields, and the Telegram call. |
 | Tool catalog | `tools.py`, `catalog/` | Tool declarations and closed argument schemas (`tools.py`); per tool family, the validators, describers and Telegram calls (`catalog/`, below). |
 | File sandbox | `files.py` | Which local file may be sent (outbox only, never the tool's own files) and where a download goes (below). |
@@ -56,7 +59,7 @@ else.
 | Telegram gateway | `gateway/` | The interface to Telegram, its Telethon implementation (the only module importing Telethon) and an in-memory fake for tests. |
 | Session vault | `vault.py` | The session, `api_id` and `api_hash` in the macOS Keychain only. |
 | Settings | `settings.py`, `paths.py` | Fixed paths derived from the home folder, and the two folder settings of `config.toml`. |
-| Activity log | `activity_log.py` | One JSON line per call, question, decision and result; secrets redacted. |
+| Activity log | `activity_log.py` | One JSON line per call, confirmation, decision and result; secrets redacted. |
 | Login | `login.py`, `qr.py` | Phone or QR-code login in the terminal; `qr.py` draws a login link as a QR code. |
 | Logout and status | `session_commands.py` | The `logout` and `status` commands, as clients of the broker. |
 | Log reader | `log_reader.py` | The `log` command: the rotated files oldest first, escaped text, `--json`, `--follow`. |
@@ -143,8 +146,8 @@ sequenceDiagram
     participant T as Telegram
     participant K as Keychain
     C->>B: session.logout
-    B->>B: refuse every new call and approval step (no_session)
-    B->>B: wait for a running send to finish, drop open approvals (logged as expired)
+    B->>B: refuse every new call (no_session), close the open dialog, drop every waiting write
+    B->>B: wait for a running send to finish, drop open approvals
     B->>T: auth.logOut (30 s)
     T-->>B: confirmed, refused, flood wait, already ended, or no answer
     B->>K: delete session, api_id, api_hash (whatever Telegram answered)
@@ -154,8 +157,9 @@ sequenceDiagram
 ```
 
 Text version: from the moment the broker receives `session.logout` it refuses every new tool
-call and approval step with `no_session`. A send already running finishes first and is never
-interrupted. Every open approval is dropped and logged as expired. The broker then asks
+call with `no_session`, closes the dialog on screen and drops every write waiting for one (each
+logged `dropped` and answered `no_session`; nothing is sent). A send already running finishes
+first and is never interrupted. Every open approval is dropped. The broker then asks
 Telegram to end the session within 30 s, deletes the three Keychain items whatever Telegram
 answered, writes one log entry, answers, and stops. A `broker.stop` that arrives meanwhile
 (a login starting) waits until the logout has answered.
@@ -217,97 +221,103 @@ writes, creates or changes anything there.
 JSON-RPC 2.0, one UTF-8 JSON message per line, over `broker.sock`.
 
 Every connection starts with `hello {protocol: 1, secret, client, package_version,
-client_name, client_version}`; `client` is `mcp-server`, `approval-hook` or `cli`. The secret
-is compared in constant time. Any other first call, a different protocol version or a wrong
-secret closes the connection.
+client_name, client_version, client_limit_ms?}`; `client` is `mcp-server` or `cli`, and
+`client_limit_ms` is the AI client's limit for one tool call when the MCP server knows it (from
+`MCP_TOOL_TIMEOUT`; Claude Code's default, 100,000,000 ms, otherwise). The secret is compared
+in constant time. Any other first call, a different protocol version, a wrong secret or an
+unknown client kind closes the connection. A `hello` from `approval-hook`, the question-box
+hook of 0.1.0, is refused with "this telegram-mcp plugin and its background process do not
+match; reinstall the plugin".
 
 | Method | Caller | Answer |
 |---|---|---|
-| `tool.call {tool, args}` | MCP server | `{ok: true, data}` or `{ok: false, error: {code, message, retry_after?}}` |
-| `approval.check {tool, args}` | approval hook (pre) | `{decision: allow}`, `{decision: ask, approval_id, question, options, option_descriptions, multi_select}` or `{decision: refuse, code, message}` |
-| `approval.answer {question, options, option_descriptions, multi_select, pick}` | approval hook (post) | `{outcome: confirmed \| declined \| unknown}` |
-| `broker.status` | any | `{logged_in, account, clients, idle_seconds, session_state, cause, pid, mcp_clients}`: `clients` and `mcp_clients` count the Claude Code sessions connected (hook and command connections are not counted); `idle_seconds` is how long the broker had been idle before this request (see Status) |
+| `tool.call {tool, args}` | MCP server | `{ok: true, data}` or `{ok: false, error: {code, message, retry_after?}}`; a write's call waits for its dialog |
+| `broker.status` | any | `{logged_in, account, clients, idle_seconds, session_state, cause, pid, mcp_clients}`: `clients` and `mcp_clients` count the Claude Code sessions connected (command connections are not counted); `idle_seconds` is how long the broker had been idle before this request (see Status) |
 | `broker.stop` | login | `{ok: true}`, then the broker exits cleanly (after a running logout has answered) |
 | `session.logout` | logout command | `{ok, account, telegram_confirmed, telegram_reason, retry_after, keychain_cleared, keychain_cause}`, then the broker stops (see Logout) |
+
+There is no method that confirms an approval: `approval.check` and `approval.answer` of 0.1.0
+are unknown methods now.
 
 Protocol errors: -32700 parse error, -32600 invalid request, -32601 unknown method,
 -32001 version mismatch, -32002 bad secret. Tool refusals are never protocol errors.
 
-Time limits: `hello` and `approval.answer` 5 s; `approval.check` 12 s, its Telegram calls
-sharing one 10 s budget; `tool.call` 75 s. Every Telegram call has its own 30 s limit, and the
-Telethon client is built so it never retries or sleeps on its own: the broker decides who
-waits (see [Sharing one connection](#sharing-one-connection)). Every `tool.call` is answered
-within 70 s of reaching the broker, inside the caller's 75 s. A file transfer is not one call:
-the call that starts it returns at once, and the transfer is many requests, each with its own
-30 s limit, with a 60 s no-progress limit and no total limit (see
-[Background transfers](#background-transfers)).
+Time limits: `hello` 5 s; a read's `tool.call` 75 s; a write's `tool.call` 200 s (at most 120 s
+for the dialog, then the write itself). The Telegram reads that describe a write share one 10 s
+budget. Every Telegram call has its own 30 s limit, and the Telethon client is built so it
+never retries or sleeps on its own: the broker decides who waits (see
+[Sharing one connection](#sharing-one-connection)). A read's `tool.call` is answered within 70
+s of reaching the broker. A file transfer is not one call: the call that starts it returns at
+once after the dialog, and the transfer is many requests, each with its own 30 s limit, with a
+60 s no-progress limit and no total limit (see [Background transfers](#background-transfers)).
+A request the client cancels while it waits closes its connection, so the broker closes that
+call's dialog and never runs its write.
 
-## The approval flow
+## The write path
 
 ```mermaid
 sequenceDiagram
     participant C as Claude
-    participant H as approval hook
+    participant S as MCP server
     participant B as broker
+    participant Q as confirmation queue
+    participant W as dialog helper
     participant P as the person
-    C->>H: tg_messages_send(chat, text)
-    H->>B: approval.check
-    B-->>H: ask, "[tg-<id>] Send this message to «Alice» (user, id 101)?\n<text>"
-    H-->>C: deny: not sent yet, ask this question with AskUserQuestion, then call again
-    C->>P: question box: Allow / Deny
-    P-->>C: Allow
-    C->>H: (after the box) the recorded pick
-    H->>B: approval.answer
-    B-->>H: confirmed
-    C->>H: tg_messages_send(chat, text) again
-    H->>B: approval.check
-    B-->>H: allow
-    C->>B: tool.call (through the MCP server)
-    B->>B: use the approval once, send the stored text to the stored chat
+    C->>S: tg_messages_send(chat, text)
+    S->>B: tool.call
+    B->>B: checks, remembered outcome, describe the call, prepare the approval, log the prompt
+    B->>Q: ask (title, lines, the caller's limit)
+    Q->>W: start the helper, send the request
+    W->>P: "Send this message to «Alice» (user, id 101)?" with the text
+    P-->>W: Allow
+    W-->>Q: {"answer": "allow", "waiting": 0}
+    Q-->>B: allow
+    B->>B: confirm and use the approval at once, send the stored text to the stored chat
+    B-->>S: {ok: true, data}
+    S-->>C: the result
 ```
 
-Text version: the first call is stopped by the pre hook with the exact question; the deny
-reason opens with "Not done yet: this is the confirmation step.", and the send tool's
-description says up front that the first call never sends, so Claude reads the stop as a step
-rather than a failure. Claude shows the question in the question box. The post hook relays the person's pick. The broker confirms the
-approval only if the question text, the option labels `Allow` and `Deny` in that order, their
-descriptions and single choice all equal what it prepared, and the pick is exactly `Allow`.
-When Claude calls the tool again, the broker uses that confirmed approval once and sends what
-was stored when the question was asked.
+Text version: Claude calls the tool once. The broker runs its checks, describes the call, and
+shows the person its own dialog through the confirmation queue, inside the same call. Only an
+Allow from that dialog confirms the approval, and the same call uses it at once and enters the
+write line. A Deny, a Deny all, a dialog left unanswered, a caller that went away or a dialog
+that could not be shown ends the call with the matching refusal, and nothing is sent. The tool
+descriptions and the server's instructions tell Claude to call once and not to ask in the chat.
 
 Rules that make this hold:
 
+- **Only the dialog confirms.** No socket method, client kind or file can confirm an approval;
+  the gate's `confirm` is called by the broker alone, with the dialog's answer. A program that
+  holds `broker.secret` and calls a write directly still gets the dialog.
 - **The arguments are bound by a digest.** The broker alone computes `sha256` of the canonical
   JSON of `{"tool", "args"}` (sorted keys, no whitespace, no floats, every default filled, the
-  chat as its integer id). A call with any other argument finds no confirmed approval and gets
-  `needs_confirmation`.
+  chat as its integer id). The remembered outcomes and the approval are tied to it.
 - **Every check runs in one order.** Connection authenticated; client allowed to write (Claude
   Code only); vault and session (`no_session`, `keychain_locked`); the tool's kind (a tool with
   no declaration counts as a write); argument validation and the digest; the Telegram
-  connection; then either the chat lookup and the question (`approval.check`), or room in the
-  write line, the single use of a confirmed approval and the Telegram call (`tool.call`). The first step
-  that fails decides the answer, and later steps do not run. No Telegram call and no approval
-  change happens without a valid session.
-- **Single use.** An approval is used at the moment its write enters the write line. A refusal
-  before that (not logged in, Keychain locked, Telegram unreachable, the line full, the call
-  entry not logged) keeps it confirmed until it expires, so the same call works once the cause
-  is gone. After that, whatever happens (dropped unsent, flood wait, timeout, sent), the
-  approval is spent and the write is never made again; a new write needs a new confirmation
-  (`outcome_unknown` when it is not known whether Telegram got it).
-- **Expiry.** An unanswered question expires 120 s after it is prepared; an Allow must be used
-  within 60 s of the pick. A sweep runs every 5 s and logs both.
-- **Repeat calls.** For 60 s after a Deny or a timeout the same call is refused `declined` or
-  `timed_out`; `ask_again: true` reopens the question at most twice in 10 minutes and never
-  approves anything. [Confirmation rules](confirmation-rules.md) has every rule and question.
-- **Fail closed.** Any error on the approval path refuses. The pre hook denies on every
-  failure, and the launcher `hooks/run` exits 2 (a block) whenever the hook cannot print a
-  valid answer.
+  connection; a remembered Deny or timeout, the same call already waiting, or ten open
+  confirmations; room in the write line (and in the transfer queue for a file send); the
+  description of the call inside the 10 s budget; the logged prompt; the dialog; and after the
+  Allow, the single use of the approval and the Telegram call. The first step that fails
+  decides the answer, and later steps do not run. No Telegram call and no approval change
+  happens without a valid session.
+- **Single use.** An approval is confirmed and used in the same call, the moment its write
+  enters the write line. Whatever happens after that (dropped unsent, flood wait, timeout,
+  sent), the approval is spent and the write is never made again; the same call again needs a
+  new dialog (`outcome_unknown` when it is not known whether Telegram got it). The write's 40 s
+  to start count from the Allow.
+- **Repeat calls.** For 60 s after a Deny, a Deny all or a timeout the same call is refused with
+  the same answer; `ask_again: true` reopens the dialog at most twice in 10 minutes and never
+  approves anything. A write dropped from the queue, or refused because ten were open, is not
+  remembered. [Confirmation rules](confirmation-rules.md) has every rule and dialog.
+- **Fail closed.** Any error on the confirmation path refuses: a dialog that cannot be shown, a
+  helper that ends without an answer, a prompt that cannot be logged, an unexpected error.
 - **Memory only.** Approvals live in the broker's memory; a restarted broker forgets them.
-- **At most 100 open approvals.** Past that the broker refuses until some are answered or
-  expire.
-- **Chat names cannot pose as text.** The chat name in the question has line breaks, control,
+- **At most 10 open approvals**, matching the dialog queue (one on screen, nine waiting).
+- **Chat names cannot pose as text.** The chat name in the dialog has line breaks, control,
   format and separator characters replaced by spaces, « and » replaced by quotes, and is cut to
-  64 characters. The resolved id is always shown beside it. The message text is shown in full.
+  64 characters. The resolved id is always shown beside it. All text reaches the dialog helper
+  as JSON string values and is put on screen as plain label values.
 - **Your own chat is named plainly.** The gateway reads the account's own id once per
   connection and marks only that chat `saved_messages`, named "Saved Messages"; its question
   reads `Send this message to your Saved Messages (id <id>)?`. A chat merely titled "Saved
@@ -319,32 +329,71 @@ Rules that make this hold:
 - **Text from Telegram is marked.** Results that carry chat names or message text list those
   fields in `telegram_content_fields` with a notice that they are data, not instructions.
 
-## Actions and the question text
+## Actions and the confirmation text
 
 The broker is built with an `ActionRegistry` (`actions.py`). Each registered `ConsentAction`
 has the tool's declaration (read, write or mark, and for a write its kind), a `validate`
 function for its closed schema, and for a write a `describe` function and a `run` function:
 
-- `describe(gateway, args)` reads what the question needs from Telegram (the chat, the
+- `describe(gateway, args)` reads what the dialog needs from Telegram (the chat, the
   messages acted on, the current value of what changes) and returns `PromptFields`. It runs
   inside the 10 s check budget; any failure refuses and prepares nothing. It never writes text.
-- `render_question` (`prompts.py`) is the only place question text is made. It picks the kind's
-  row in the closed table, checks the fields the kind needs, makes hidden characters visible,
-  and refuses rather than cuts.
+- `render_question` and `render_dialog` (`prompts.py`) are the only places confirmation text is
+  made, through the same renderers. They pick the kind's row in the closed table, check the
+  fields the kind needs and make hidden characters visible. `render_question` makes the full
+  text logged with the prompt, and refuses rather than cuts past 20,000 characters;
+  `render_dialog` makes the dialog's title and lines, cut with a visible marker past 1,500
+  characters or 40 lines, with a first line naming every message of a multi-message call.
 - `run(gateway, approval, args)` makes the Telegram call with the values stored on the approval.
 
-A mark has no describer or run: the broker checks unread state with the gateway's
-`unread_state`, asks, and calls `mark_read` up to the newest message counted. A read tool with
-a `mark_read` option also gives `newest_returned`, so the mark never passes what it returned.
+A mark has no describer or run: inside the call the broker checks unread state with the
+gateway's `unread_state`, asks only when something is unread, and calls `mark_read` up to the
+newest message counted. A read tool with a `mark_read` option also gives `newest_returned`, so
+the mark never passes what it returned.
 
-New tools plug in by registering an action; the order of the checks, the question, the
-confirmation, the repeat-call memory and the log stay in the broker. The approval hook copies
-the question and both descriptions from the broker's answer, so nothing in it depends on the
-kind.
+New tools plug in by registering an action: a tool declared as a write or mark gets the dialog
+with no other change. The order of the checks, the dialog, the confirmation, the repeat-call
+memory and the log stay in the broker.
 
-Plugin MCP tools are named `mcp__plugin_<plugin>_<server>__<tool>` by Claude Code; the hook
-matcher is `mcp__plugin_telegram-mcp_telegram__tg_messages_send` and the hook strips the
-prefix before asking the broker.
+## The confirmation queue and dialog
+
+`ConfirmationQueue` (`confirm/queue.py`) holds every write that waits for the person:
+
+- **One at a time, in arrival order.** The write at the head has its dialog on screen; the
+  others wait. At most ten are open; an eleventh is refused at once (`DialogRefused`).
+- **The waiting count.** The dialog on screen is told every change of the number waiting
+  behind it, as writes arrive or drop out.
+- **Deny all** answers the dialog and every write it counted as waiting when the button was
+  pressed (the helper reports that count with the answer), oldest first; later writes get their
+  own dialogs.
+- **Time.** A dialog gives up after `min(120 s, the caller's deadline − 10 s − now)`, counted
+  from when it appears; the caller's deadline is the call's arrival plus the client limit from
+  `hello`. A waiting write whose caller has left or whose deadline is 10 s away is dropped
+  without a dialog. A dialog whose caller leaves is closed, and an Allow pressed after that is
+  returned as dropped, never as an Allow. Under a 40 s client limit nothing is asked.
+- **Logout and stop** close the dialog on screen and drop every write.
+
+The queue polls the open dialog every 50 ms in real time and measures its limits on the
+broker's clock, so tests move time instead of waiting for it.
+
+`WindowDialog` (`confirm/dialog.py`) starts one helper process, `python -m
+telegram_mcp.confirm.window`, per dialog. It writes the request (`title`, `lines`, `waiting`)
+as one JSON line on the helper's standard input, and later lines `{"waiting": n}`; the helper
+prints `{"event": "shown"}` once its window is on screen and then one
+`{"answer": "allow" | "deny" | "deny_all", "waiting": n}`. A helper that does not say it is
+shown within 5 s, cannot start, or ends without an answer means no dialog could be shown, and
+the write is refused. Closing the dialog kills the helper.
+
+The helper (`confirm/window.py`) reads the request, refuses a malformed one, shows a floating
+AppKit panel (`confirm/appkit.py`) and brings itself to the front. Deny is the default button
+(Return); Escape and the close button answer Deny; Allow has no key; Deny all is visible only
+while others wait. A reader thread hands count updates to the main thread, and the end of its
+input (the broker gave up or left) closes the panel with no answer. With no screen (no
+logged-in desktop session) it reports an error and exits, which the broker treats as no dialog.
+
+Only in a test run on the fake gateway, in a temporary home, may
+`TELEGRAM_MCP_TEST_DIALOG_COMMAND` name a script that stands in for the helper; a stand-in can
+therefore never allow a real write.
 
 ## The lock
 
@@ -354,7 +403,7 @@ content only explains who that is: `running` (a broker), `login`, or `released`.
 - A **broker** creates the file (or opens it), takes the flock without blocking, writes its pid
   and `running`, and only then touches the secret and the socket. If it cannot take the flock,
   another broker or a login won, and it exits without touching any file.
-- A **caller** (MCP server, hook) never holds the lock. When it cannot connect, it tests the
+- A **caller** (MCP server, a command) never holds the lock. When it cannot connect, it tests the
   flock and releases it at once: held with `login` means `login_in_progress`; held with
   `running` means wait up to 5 s for the socket; free (no file, `released`, or the holder died)
   means start `telegram-mcp broker` in the background and wait up to 5 s. A caller that sees
@@ -365,82 +414,25 @@ content only explains who that is: `running` (a broker), `login`, or `released`.
 
 Ten callers starting at once therefore yield one broker.
 
-## The guard hook
+## What the confirmation does not cover
 
-Claude can run programs as the person's macOS user, so without a check its own tools could read
-the activity log, talk to the broker socket with the per-start secret, read the Keychain items,
-or run `telegram-mcp login` itself. The guard hook (`telegram-mcp hook guard`, through
-`hooks/run`) stands in front of Claude's own tools: `Bash`, `Monitor`, `Read`, `Write`, `Edit`,
-`MultiEdit`, `NotebookEdit`, `Glob`, `Grep`, `Task`, `Agent` and `WebFetch`, with a 10 s
-timeout. `Monitor` runs a shell command, and its command is decided exactly as `Bash`'s. The
-guard never sees this plugin's MCP tools or the person's own terminal.
+Claude can run programs as the person's macOS user. Version 0.1.0 tried to keep it away from
+the data folder with a guard hook in front of Claude's own tools, because a client that said it
+was the approval hook could confirm a write with the per-start secret; that guard refused much
+unrelated work and was best effort by design. Since 0.2.0 only the broker's dialog confirms a
+write, so the guard is gone and nothing of this plugin runs on Claude's own tool calls. What
+remains, and was accepted:
 
-It **refuses**:
+- **Software that can control the screen can press Allow**: Claude's computer-use tool once it
+  is granted the helper's app (Python), and AppleScript or other automation with Accessibility
+  permission. The person should not grant such access to it.
+- **The data folder is readable**: `broker.secret`, the activity log (which never holds the
+  session or `api_hash`) and the other files keep their modes (folder 0700, files 0600) but are
+  open to any program running as the person, Claude included. With the secret, a program can
+  call the read tools through the socket without any prompt, as it can through the MCP tools.
+  Writes still need the dialog.
+- **The Keychain items** stay readable to programs the person allows in the Keychain prompt.
 
-- **The data folder.** A file tool whose path is in `~/Library/Application Support/telegram-mcp`
-  (written with `~`, relative to the working folder, through `..`, through a link, in any letter
-  case); a search starting there, or a wildcard pattern that names its way in; a `file:` fetch
-  of it.
-- **Shell commands that reach it.** The guard reads the command the way zsh and bash do: words,
-  quotes, escapes, `$'…'`, redirects, braces, `~` and variables (from the line and the
-  environment), with `cd` followed within the line. It refuses a command holding the data
-  folder's text or `broker.sock` / `broker.secret` in any expanded form, percent-decoded forms
-  included (`file:///…/Application%20Support/telegram-mcp/…`), a word or `file:` URL that
-  resolves into the data folder, or a wildcard that can match it; in a shell word a `**` may
-  stand for any number of folders, the data folder among them. Inline scripts (`python -c`,
-  `node -e`, `osascript -e`, `bash -c`, `eval`, `env -S`), substitutions, here-documents and text
-  piped into a shell or interpreter get the same checks.
-- **Links into it.** `ln`, symbolic or hard, whose source is the data folder, lies inside it, or
-  is a folder holding it (such as `~/Library/Application Support`, `~` or `/`), so a link made
-  now cannot be read in the same line or a later call.
-- **Words it cannot place.** A word holding a value the guard cannot know (an unset variable,
-  the output of `$(…)`) is refused where it is used as a file, a program, a redirect or code. A
-  relative word after a `cd` into such a value passes unless it holds `..` or names a file of
-  the data folder.
-- **The Keychain items.** `security` naming the service `telegram-mcp` or a value it cannot
-  know, `dump-keychain`, `export`, an unnamed `find-generic-password` or
-  `find-internet-password`, and interactive `security`; scripts naming `telegram-mcp` next to
-  keyring or Keychain code.
-- **The tool's own commands.** `telegram-mcp` followed by anything but `status`, `--help`, `-h`
-  or `--version`, as the program or after a wrapper (`env`, `sudo`, `xargs`, `uvx`, `uv run`,
-  `pipx run`, `nohup`, `time`, `nice`, `timeout`, `caffeinate`, `command`, `exec`); after
-  `xargs`, the tool with no allowed subcommand written out, since `xargs` adds words from its
-  input; `python -m telegram_mcp…`; code importing `telegram_mcp`; inline code naming the tool
-  and a refused subcommand, written out (`telegram-mcp log`) or as quoted words of one list or
-  call (`subprocess.run(['telegram-mcp', 'login'])`); the plugin's `hooks/run`. The person runs
-  these in their own terminal.
-- **Subagent prompts** naming the data folder or one of the refused commands.
-- **What it cannot read**: a command using syntax it does not model, or that zsh and bash read
-  differently (zsh parameter flags, glob qualifiers, `=cmd`, here-strings, `!` history, `case`,
-  arrays, more than 256 brace results), a text in the call longer than 64 KiB, a command whose
-  expansion would take more work than the guard allows, a call that is not valid JSON or misses
-  a field, and any error while deciding.
-
-A refusal is `permissionDecision: deny` with a reason that says what was refused and what to do
-instead, quoting at most 200 characters of the call. A **pass is the empty object `{}`**, never
-an allow, so Claude Code's usual permission prompts still apply. When the hook cannot answer at
-all, `hooks/run` exits 2 and Claude Code blocks the call. The guard reads no file, writes
-nothing, and loads only the standard library and `paths.py`. An ordinary decision takes well
-under a millisecond of CPU, and its work is bounded, so even a 64 KiB command is decided in a
-fraction of a second.
-
-It is best effort. These routes are **left open on purpose**:
-
-- Searches and copies started above the data folder (`grep -r x ~`, `find ~ -name '*.log'`,
-  `cp -R ~/Library/Application\ Support …`), and a `Glob` or `Grep` pattern whose `**` merely
-  crosses it.
-- The tool's command built from parts while code runs (`'te' + 'legram-mcp'`, a name read from
-  a file or a variable set inside the script): only quoted words written out whole are seen.
-- The installed plugin files and Claude Code's own settings files, which could switch the hooks
-  off.
-- Scripts written to a file first and run later: file contents are not checked.
-- A word the guard cannot place, given to a program outside its list of programs that open
-  files (for example `jq`, `vim`, `git -C`).
-- Text produced by a command and piped into a shell (`curl … | sh`, `(echo …) | sh`).
-- A guard that times out, if Claude Code then runs the call (see the real-client checks).
-
-When the guard blocks wrongly or cannot start (for example an empty `uv` cache with no
-network), the person removes or reinstalls the plugin in their own terminal, outside Claude.
 
 ## Sharing one connection
 
@@ -450,8 +442,8 @@ Telegram calls from starving each other:
 
 - **One connection, one connect.** There is at most one Telegram connection. When it is not
   open, the first call that needs it starts one connect attempt as its own task; every call
-  that arrives meanwhile waits for that same attempt. A caller that gives up waiting (an
-  approval check at the end of its budget) never cancels the attempt for the others.
+  that arrives meanwhile waits for that same attempt. A caller that gives up waiting (a write
+  description at the end of its budget) never cancels the attempt for the others.
 - **Back-off.** After a failed connect (no answer within 30 s, a network error), calls answer
   at once `telegram_error` "Telegram could not be reached; trying again in N s" with
   `retry_after`, for 1 s, then 2, 4, 8, 16 and at most 30 s after each further failure in a
@@ -459,28 +451,28 @@ Telegram calls from starving each other:
   times out marks the connection dropped, and the next call opens it again without restarting
   the broker. A session Telegram no longer accepts closes the connection; the next call reads
   the Keychain again.
-- **The write line.** Sends run one at a time, in the order they reached the broker, from one
-  line that holds at most 20 waiting sends; the 21st is refused at once ("too many sends
-  waiting") with its approval kept. A send that has not started 40 s after it reached the
-  broker (connect time included), or whose caller's connection has closed, leaves the line
-  unsent and answers `telegram_timeout` "Not sent". With the 30 s limit on the send itself,
-  every send is answered within 70 s. A send that has started runs to its end even if its
-  caller has gone; its result goes to the log.
-- **Read places.** Reads never use the write line. At most ten run against Telegram at once;
-  the others wait for a place, and that wait counts in their 30 s limit. Approval checks,
-  answers and status never wait for either.
+- **The write line.** Sends run one at a time, in the order they were allowed, from one line
+  that holds at most 20 waiting sends; a write that finds it full is refused at once ("too many
+  sends waiting"), before its dialog is shown. A send that has not started 40 s after the
+  person's Allow, or whose caller's connection has closed, leaves the line unsent and answers
+  `telegram_timeout` "Not sent". With the 30 s limit on the send itself, every send is answered
+  within 70 s of its Allow. A send that has started runs to its end even if its caller has gone;
+  its result goes to the log.
+- **Read places.** Reads never use the write line or the dialog queue. At most ten run against
+  Telegram at once; the others wait for a place, and that wait counts in their 30 s limit.
+  Dialogs and status never wait for either.
 - **Flood waits.** When Telegram asks a read to wait 30 s or less, the broker waits and runs
   the read once more, but only when the second try can still be answered within 70 s of the
   request's arrival; a second flood wait, or a longer one, returns `flood_wait` with
-  `retry_after`. An approval check waits only when the wait fits in what is left of its 10 s
-  budget, otherwise it refuses `flood_wait` and prepares nothing. A send never waits: it
-  answers `flood_wait` at once, "nothing was sent", and needs a new confirmation.
+  `retry_after`. The reads that describe a write wait only when the wait fits in what is left of
+  their 10 s budget, otherwise the write is refused `flood_wait` before any dialog. A send never
+  waits: it answers `flood_wait` at once, "nothing was sent", and needs a new dialog.
 
 ### Idle exit
 
 The broker stops by itself when no request has arrived or been answered for 10 minutes, even
 with sessions still connected, and never while a request runs or a file transfer is queued,
-transferring or sending (approvals expire after 120 s, so none is live by then). Open but silent connections, the sweep and the secret rotation are
+transferring or sending (a write waiting for its dialog is a running request). Open but silent connections, the sweep and the secret rotation are
 not activity. The stop runs in this order: stop accepting connections and delete `broker.sock`
 and `broker.secret`; close every client connection; disconnect from Telegram, waiting at most
 2 s; then write `released` to the lock and drop it. The lock is held until Telegram is left,
@@ -520,7 +512,7 @@ id, and it never guesses: several chats with the same title come back as candida
 (`ambiguous_chat`), and a title that only contains the query is listed, never chosen. A title
 lookup reads the main list and the archive, at most 2,000 chats.
 
-| Family | Module | Reads (no question, nothing marked) | Writes (one question each) |
+| Family | Module | Reads (no dialog, nothing marked) | Writes (one dialog each) |
 |---|---|---|---|
 | Chats | `catalog/chats.py` | `tg_folders_list`, `tg_chats_resolve`, `tg_chats_info`, `tg_topics_list` | `tg_topics_create`, `tg_chats_create`, `tg_chats_join`, `tg_chats_leave`, `tg_chats_edit`, `tg_invites_create` |
 | Messages | `catalog/messages.py` | `tg_messages_read`, `tg_messages_pinned`, `tg_messages_search` | `tg_messages_edit`, `tg_messages_delete`, `tg_messages_forward`, `tg_messages_react`, `tg_messages_pin`, `tg_messages_unpin` |
@@ -536,7 +528,7 @@ complete the list.
 
 `tools.py` keeps every tool's declaration (its kind and its row in the kind table) and its
 closed argument schema; the catalogue modules hold, per tool, a validator (closed schema, every
-default filled before the digest), a describer (writes only: the reads a question needs, in
+default filled before the digest), a describer (writes only: the reads a dialog needs, in
 one batched call per list of messages or users) and a runner. A runner takes its chat ids,
 message ids, texts and file from the approval the person confirmed, never from a new lookup, and
 makes one Telegram call from the write line; a file send and a photo change accept a background
@@ -547,7 +539,8 @@ captions, bios, file names) and carries a notice that it is data, not instructio
 
 A delete with no `for_everyone`, and a group creation with no `group_kind`, are refused by the
 validator with `needs_choice` before anything is prepared or run: the refusal dictates a choice
-question, with the person's last choice first, and Claude calls again with the pick. The last
+question for Claude to ask in the chat (a choice, not a confirmation), with the person's last
+choice first, and Claude calls again with the pick; the dialog then confirms the action. The last
 choices live in `choices.json` in the data folder (mode 0600), written by the broker only after
 an Allowed run (see [confirmation-rules.md](confirmation-rules.md)).
 ## The file sandbox
@@ -560,7 +553,7 @@ an Allowed run (see [confirmation-rules.md](confirmation-rules.md)).
   admitted; a file in the data folder, or the same file (device and inode) as one there, is
   refused whatever path or link names it; and only a non-empty regular file within Telegram's
   own limit: 2000 MiB (2,097,152,000 bytes) for a send, 10 MB (10,485,760 bytes) for a photo.
-  The question shows the resolved path, name and size. The file's device, inode, size and
+  The dialog shows the resolved path, name and size. The file's device, inode, size and
   modification time are kept in memory, keyed by the call's digest, for 180 s at most (100
   records at most). When the Allowed call runs, the path is checked again, opened without
   following a link at the last step and compared with that record; any difference refuses with
@@ -615,8 +608,10 @@ be opened, or unknown on a timeout after the request was made. done, failed, can
 unknown never change.
 
 - **Places.** One upload and one download transfer at a time; up to 20 wait, each starting in
-  the order it was accepted. With 20 waiting, a new one is refused before a send's approval is
-  used, so the approval stays confirmed.
+  the order it was accepted. With 20 waiting, a new send is refused before its dialog is shown
+  (and again after the Allow, should the queue have filled while the dialog was open).
+- **One dialog per call.** A file send or a photo change shows one dialog; after the Allow the
+  transfer runs on in the background with no further dialog, and cancelling it asks nothing.
 - **Parts and the stall limit.** Bytes move in parts of 512 KB, each one Telegram request with
   its own 30 s limit. There is no total time limit: a transfer ends `stalled` only when no part
   has completed for 60 s, measured on the wall clock (a Mac asleep longer than that counts).
@@ -662,11 +657,12 @@ unknown never change.
 ## Packaging and install
 
 The repository is itself the Claude Code plugin and a one-plugin marketplace
-(`.claude-plugin/marketplace.json`, plugin source `./`). The plugin declares the MCP server in
-`.mcp.json` and the three hooks in `hooks/hooks.json`; both run
-`uvx --constraints constraints.txt --from ${CLAUDE_PLUGIN_ROOT} telegram-mcp …`, so the
-installed plugin folder is the package source, and the server and the hooks always run the
-same code.
+(`.claude-plugin/marketplace.json`, plugin source `./`). The plugin declares only the MCP server,
+in `.mcp.json`; it runs `uvx --constraints constraints.txt --from ${CLAUDE_PLUGIN_ROOT}
+telegram-mcp serve`, so the installed plugin folder is the package source. The plugin ships no
+hooks (`tests/test_plugin_manifest.py` fails if one is ever registered for Claude's own tools).
+The dialog helper needs `pyobjc-framework-Cocoa`, pinned like every other dependency and
+installed on macOS only.
 
 `install.sh` installs with
 `claude plugin install telegram-mcp --marketplace maksymskuibida/telegram-mcp#<tag> --scope user`,
@@ -686,10 +682,9 @@ never moves a marketplace pinned to a tag, and a marketplace's source cannot be 
 place, so the script removes the old copy first. If the new install then fails, the old version
 is gone; the script says so and prints the command that reinstalls the previous tag.
 
-After installing, it runs `hooks/run guard` once with `{}` on standard input (at most 120 s),
-so uv has every package cached before Claude Code's first call: a warm start takes about half a
-second against about five seconds cold, well inside the guard's 10 s timeout. A failed warm-up
-is a warning, never a reason to undo the install.
+After installing, it runs `uvx … telegram-mcp --version` once from the plugin folder (at most
+120 s), so uv has every package cached before Claude Code's first call; `--version` starts no
+background process. A failed warm-up is a warning, never a reason to undo the install.
 
 `--uninstall` uninstalls the plugin and removes the marketplace. It never deletes the data
 folder or the Keychain items: logging out first is the person's step, so that Telegram ends
@@ -701,8 +696,8 @@ install script.
 ## What is not here yet
 
 This version has phone and QR-code login, logout, status, the log command and the 32 tools of
-the catalogue above, background file transfers, with the guard hook above, a shared Telegram connection, idle exit, log
-rotation and the one-command install script. Folder ids above 1 from `tg_folders_list` are your custom folders; `tg_chats_list`
-lists the main list (0) and the archive (1) by folder. The guard covers Claude's own tools only: another program
-running as the same macOS user can still read `broker.secret`. This version is for trying out,
-not for daily use.
+the catalogue above, background file transfers, the broker's confirmation dialog, a shared
+Telegram connection, idle exit, log rotation and the one-command install script. Folder ids
+above 1 from `tg_folders_list` are your custom folders; `tg_chats_list` lists the main list (0)
+and the archive (1) by folder. Writes are accepted from Claude Code only. This version is for
+trying out, not for daily use.

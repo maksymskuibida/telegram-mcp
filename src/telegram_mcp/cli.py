@@ -1,4 +1,4 @@
-"""The `telegram-mcp` command: login, logout, status, log, serve, broker and hook.
+"""The `telegram-mcp` command: login, logout, status, log, serve and broker.
 
 Every command first makes new files private (umask 077) and checks the platform. Exit codes:
 0 ok, 1 failed with a message, 2 refused (wrong platform, Keychain unavailable, not logged in).
@@ -14,8 +14,6 @@ from typing import NoReturn
 from telegram_mcp import __version__
 from telegram_mcp.paths import FixedPaths
 from telegram_mcp.platform import require_macos, secure_umask
-
-HOOK_NAMES = ("approval-pre", "approval-post", "guard")
 
 
 class _CommandParser(argparse.ArgumentParser):
@@ -37,7 +35,9 @@ def _whole_number_from_1(text: str) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = _CommandParser(
         prog="telegram-mcp",
-        description="Use your own Telegram account from Claude Code, confirming every write.",
+        description=(
+            "Use your own Telegram account from Claude Code, confirming every write in a dialog."
+        ),
     )
     parser.add_argument("--version", action="version", version=f"telegram-mcp {__version__}")
     commands = parser.add_subparsers(dest="command", required=True, parser_class=_CommandParser)
@@ -53,8 +53,6 @@ def build_parser() -> argparse.ArgumentParser:
     log.add_argument("--json", action="store_true", help="the stored JSON lines")
     commands.add_parser("serve", help="the MCP server; Claude Code starts it")
     commands.add_parser("broker", help="the background connection; started on demand")
-    hook = commands.add_parser("hook", help="a Claude Code hook; Claude Code runs it")
-    hook.add_argument("name", choices=HOOK_NAMES)
     return parser
 
 
@@ -64,14 +62,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     paths = FixedPaths.from_home()
     command: str = args.command
-    if command == "hook" and args.name == "guard":
-        # The guard runs before every shell and file call: it loads only the standard library
-        # and the fixed paths, never the broker client that telegram_mcp.hooks pulls in.
-        from telegram_mcp.guard import run_guard
-
-        return run_guard(paths, sys.stdin, sys.stdout)
-    if command in ("login", "logout", "status", "log"):
-        return _person_command(command, args, paths)
     if command == "broker":
         from telegram_mcp.broker.server import run_broker
 
@@ -80,9 +70,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         from telegram_mcp.mcp_server import run_server
 
         return run_server(paths)
-    from telegram_mcp.hooks import run_hook
-
-    return run_hook(args.name, paths)
+    return _person_command(command, args, paths)
 
 
 def _person_command(command: str, args: argparse.Namespace, paths: FixedPaths) -> int:

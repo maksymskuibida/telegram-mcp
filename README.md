@@ -4,7 +4,7 @@ Use your own Telegram account from Claude Code. Claude can read your chats, sear
 look up people and download files freely. Every action that changes anything — sending,
 editing, deleting, forwarding, reacting, pinning, creating or leaving chats, invite links,
 admin rights, your profile, file sends — and every marking as read runs only after **you**
-pick **Allow** in Claude Code's question box. Each Allow runs exactly one action.
+press **Allow** in a confirmation dialog on your Mac. Each Allow runs exactly one action.
 
 Everything runs locally on your Mac. Your Telegram session is kept in the macOS Keychain and
 never leaves the machine except to talk to Telegram.
@@ -18,18 +18,21 @@ never leaves the machine except to talk to Telegram.
 - [Install](#install)
 - [Log in](#log-in)
 - [Using it](#using-it)
+- [The confirmation dialog](#the-confirmation-dialog)
+- [What the dialog does not protect against](#what-the-dialog-does-not-protect-against)
 - [Folder settings](#folder-settings)
 - [Status and the activity log](#status-and-the-activity-log)
 - [Log out](#log-out)
 - [Update or roll back](#update-or-roll-back)
+- [Upgrading to 0.2.0](#upgrading-to-020)
 - [Uninstall](#uninstall)
-- [The guard, and what it does not cover](#the-guard-and-what-it-does-not-cover)
 - [What is not verified yet](#what-is-not-verified-yet)
 - [Troubleshooting](#troubleshooting)
 
 ## Requirements
 
-- **macOS.** Other systems are refused.
+- **macOS**, used from its desktop (the confirmation dialog needs your logged-in desktop
+  session; over SSH every write is refused). Other systems are refused.
 - **Claude Code**, in the terminal or in the desktop app's Code tab, with its `claude`
   command line on your `PATH` ([install Claude Code](https://code.claude.com/docs/en/setup)).
 - **[uv](https://docs.astral.sh/uv/getting-started/installation/)**, which brings `uv` and
@@ -44,13 +47,13 @@ never leaves the machine except to talk to Telegram.
 Run this in your terminal:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/maksymskuibida/telegram-mcp/v0.1.0/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/maksymskuibida/telegram-mcp/v0.2.0/install.sh | sh
 ```
 
 To install a specific release tag instead:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/maksymskuibida/telegram-mcp/v0.1.0/install.sh | sh -s -- --tag vX.Y.Z
+curl -fsSL https://raw.githubusercontent.com/maksymskuibida/telegram-mcp/v0.2.0/install.sh | sh -s -- --tag vX.Y.Z
 ```
 
 What the script does, in order:
@@ -63,34 +66,35 @@ What the script does, in order:
    - Already installed at this tag: it says so and changes nothing.
    - Installed at another tag: it first checks with `git ls-remote` that the tag exists on
      GitHub (if it does not, or GitHub cannot be reached, it refuses and changes nothing), then
-     removes that copy and installs this one, so the MCP server and the hooks move together.
+     removes that copy and installs this one.
    - A marketplace named `telegram-mcp` added from somewhere else (a local folder, another
      repository): it refuses and changes nothing; run `--uninstall` first.
 3. **Installs** the plugin for your user, pinned to the tag:
    `claude plugin install telegram-mcp --marketplace maksymskuibida/telegram-mcp#<tag> --scope user`,
    then checks that Claude Code reports exactly that tag.
-4. **Prepares the guard hook** by running it once, so uv has every package cached before
-   Claude Code's first call. If this fails you get a warning only; the plugin is installed.
+4. **Prepares the Python packages** by running `telegram-mcp --version` once, exactly as the
+   MCP server is started, so uv has every package cached before Claude Code's first call. If
+   this fails you get a warning only; the plugin is installed.
 5. **Prints the next steps**, including an alias for the `telegram-mcp` command.
 
 The script exits 0 when it is done or had nothing to do, 1 when a step failed (the message
 says which, and how to get back to where you were), and 2 when it refused.
 
-The plugin registers its MCP server, named `telegram`, and its hooks by itself: there is no
-MCP configuration to write. Start a new Claude Code session and run `/mcp`; `telegram` is
-listed with its tools (they appear to Claude as
-`mcp__plugin_telegram-mcp_telegram__tg_…`). `/hooks` lists the plugin's three hooks.
+The plugin registers its MCP server, named `telegram`, by itself: there is no MCP
+configuration to write. Start a new Claude Code session and run `/mcp`; `telegram` is listed
+with its tools (they appear to Claude as `mcp__plugin_telegram-mcp_telegram__tg_…`). The plugin
+installs **no hooks**: nothing of it runs when Claude uses its own shell, file or search tools.
 
 ### Without the script
 
 The script runs only documented Claude Code commands. To do the same by hand:
 
 ```bash
-claude plugin install telegram-mcp --marketplace maksymskuibida/telegram-mcp#v0.1.0 --scope user
+claude plugin install telegram-mcp --marketplace maksymskuibida/telegram-mcp#v0.2.0 --scope user
 ```
 
-This skips the checks and the guard hook's first run, so the first call in Claude Code may
-take several seconds while uv downloads its packages.
+This skips the checks and the first run, so the first call in Claude Code may take several
+seconds while uv downloads its packages.
 
 ### The `telegram-mcp` command
 
@@ -127,26 +131,67 @@ The session, `api_id` and `api_hash` are stored as three items of the Keychain s
 ## Using it
 
 Ask Claude in plain words: "list my unread chats", "what did Anna write yesterday", "send
-'running late' to my Saved Messages". Reads run straight away and never mark anything as read.
+'running late' to my Saved Messages". Reads run straight away, ask nothing and never mark
+anything as read.
 
-For anything that changes something, the first call never acts. Claude shows you a question
-box such as:
-
-```
-Send this message to your Saved Messages (id 123456789)?
-running late
-```
-
-with two choices:
-
-- **Allow** — the action runs once, exactly as shown. Calling again asks again.
-- **Deny** — nothing happens. For 60 seconds the same call is refused without a new question,
-  unless you tell Claude in the chat to try again.
-
-An unanswered question expires after two minutes, and an Allow must be used within one
-minute. Some actions ask a choice first (delete for everyone or only for you, group or
-channel). The full list of questions and rules is in
+For anything that changes something, the call itself shows the confirmation dialog on your
+Mac and waits for your answer; Claude does not ask in the chat. Some actions ask a choice
+first, in the chat (delete for everyone or only for you, basic group or supergroup). The full
+list of what each dialog says, and the rules, is in
 [docs/confirmation-rules.md](docs/confirmation-rules.md).
+
+## The confirmation dialog
+
+The dialog comes from the tool's own background process, in front of your other windows.
+It shows:
+
+- **What will happen**, in your terms: the action and the chat or person by name, with its id
+  so that two chats with the same name, or a chat with no name, are told apart, for example
+  `Send this message to «Anna» (user, id 123456789)?`.
+- **The text, file or messages** it covers: the message text exactly as it will be sent (line
+  breaks kept, hidden characters shown as `[U+XXXX]`), a file's path, name and size, and for a
+  forward or delete of several messages how many and which ones. A long text is cut, with
+  "… (N more characters)" at the end.
+- **"N more waiting"** when other writes wait behind it, updated while it is open.
+
+Its buttons:
+
+- **Allow** runs this one action, exactly as shown. It has no key: no key alone ever allows.
+- **Deny** is the default: **Return** presses it, and **Escape** or closing the window counts
+  as Deny too. Nothing happens, and for 60 seconds the same call is refused without a new
+  dialog, unless you tell Claude in the chat to try again.
+- **Deny all** (only while others wait) denies this write and every one the dialog counted as
+  waiting. Each of them is told "too many open confirmations: the person declined all waiting
+  writes".
+
+Other rules:
+
+- A dialog left unanswered for **120 seconds** counts as a Deny (Claude is told the time ran
+  out). The 120 seconds start when the dialog appears.
+- Dialogs come **one at a time**, in the order the calls arrived. At most **10** can be open at
+  once (the one on screen and nine waiting); an 11th call is refused straight away, so Claude
+  cannot pile them up.
+- If Claude gives up on a call (it was cancelled, or ran out of time), its dialog closes and the
+  action never runs, even if you press Allow at that moment.
+- If no dialog can be shown (no logged-in desktop, for example over SSH), every write is
+  refused and Claude is told why. Nothing is sent.
+- If you lowered Claude Code's tool-call limit (`MCP_TOOL_TIMEOUT`), the dialog always ends 10
+  seconds before it; under 40 seconds every write is refused with a message saying how to raise
+  it.
+
+## What the dialog does not protect against
+
+These risks remain, and you accepted them by choosing this design:
+
+- **Software that can control your screen could press Allow.** That includes Claude's
+  computer-use tool once you grant it the app that shows the dialog (Python), and AppleScript
+  or other automation with Accessibility permission. Do not give such access to Python or the
+  terminal Claude runs in, and watch what Claude runs.
+- **Claude can read the tool's own files.** Nothing hides the data folder any more: Claude can
+  read `broker.secret` (the key to the background process) and the activity log (which never
+  holds your session or `api_hash`). With the key it can call the read tools through the
+  background process directly, without any prompt, just as it can through the MCP tools. Only
+  writes are confirmed, and only in the dialog.
 
 ## Folder settings
 
@@ -160,7 +205,7 @@ downloads_dir = "~/Downloads/telegram-mcp"       # where downloads are saved (de
 ```
 
 - Only a file inside `outbox_dir` can be sent, up to 2000 MiB (a photo up to 10 MB). Put a file
-  there yourself, then ask Claude to send it; it uploads in the background.
+  there yourself, then ask Claude to send it; after your Allow it uploads in the background.
 - Downloads go into `downloads_dir` only, never replacing a file, up to 4000 MiB, in the
   background. A transfer stops only after 60 s with no progress.
 - Each value is an absolute path or starts with `~`, lies inside your home folder, contains no
@@ -177,7 +222,8 @@ prints whether you are logged in (and as whom), whether the background connectio
 and how many Claude sessions use it. It exits 0 when logged in, 1 when Telegram could not be
 reached and 2 when not logged in.
 
-Every tool call, question, decision and result is written to the activity log,
+Every tool call, dialog, decision (allowed, declined, declined all, timed out, dropped, could
+not be shown) and result is written to the activity log,
 `~/Library/Application Support/telegram-mcp/activity.log` (mode 0600). Secrets are never
 written to it. When it would pass 10 MB it is rotated to `activity.log.1`, and older files move
 up to `activity.log.4`; the oldest is deleted.
@@ -202,9 +248,9 @@ telegram-mcp logout          # asks "Log out of Telegram as …? [y/N]"
 telegram-mcp logout --yes
 ```
 
-It ends the session at Telegram and deletes the three Keychain items. If Telegram does not
-answer, this Mac is still logged out, and it tells you how to end the session from another
-device (Settings → Devices).
+It ends the session at Telegram and deletes the three Keychain items. Any open dialog closes
+and nothing it held is sent. If Telegram does not answer, this Mac is still logged out, and it
+tells you how to end the session from another device (Settings → Devices).
 
 ## Update or roll back
 
@@ -219,14 +265,26 @@ The script removes the installed copy and installs the tag you named; your login
 log stay. Rolling back is the same command with the previous tag. Update the `telegram-mcp`
 alias with the line the script prints, and start a new Claude Code session.
 
+## Upgrading to 0.2.0
+
+- **The question box in the chat is gone.** Writes are now confirmed in a dialog on your Mac,
+  shown by the tool itself inside the call; Claude no longer asks you in the chat first.
+- **The guard hook is gone.** The plugin no longer runs anything before Claude's own shell,
+  file, search or subagent calls, so it never refuses ordinary work in other projects.
+- **Reinstall the plugin** with the install command above, then start a new Claude Code
+  session. A 0.1.0 hook still running against the new background process is refused with
+  "this telegram-mcp plugin and its background process do not match; reinstall the plugin".
+  Questions that were still open in 0.1.0 are not carried over: the next write simply shows a
+  dialog.
+
 ## Uninstall
 
 1. Log out first, so the session is removed from the Keychain and ended at Telegram:
    `telegram-mcp logout`
-2. Remove the plugin, its MCP server and its hooks:
+2. Remove the plugin and its MCP server:
 
    ```bash
-   curl -fsSL https://raw.githubusercontent.com/maksymskuibida/telegram-mcp/v0.1.0/install.sh | sh -s -- --uninstall
+   curl -fsSL https://raw.githubusercontent.com/maksymskuibida/telegram-mcp/v0.2.0/install.sh | sh -s -- --uninstall
    ```
 
 3. Optionally delete the data folder (settings and activity log):
@@ -236,49 +294,25 @@ alias with the line the script prints, and start a new Claude Code session.
 If you skipped step 1, the uninstall tells you how to delete the three Keychain items with
 `security delete-generic-password`; end the session in Telegram under Settings → Devices.
 
-## The guard, and what it does not cover
-
-The plugin also installs a **guard hook** that runs before Claude's own shell, file, search,
-fetch and subagent calls. It refuses the ones that reach the data folder, the Keychain items
-or the tool's own commands (`login`, `logout`, `log`, `broker` and the rest), and tells Claude
-to ask you to run them in your own terminal. It passes everything else untouched, so your
-usual permission prompts still apply.
-
-**This guard and the question box are best effort.** Claude can run programs as your macOS
-user. The guard blocks the routes listed above, not every conceivable one. These are **not
-covered**:
-
-- Searches and copies started above the data folder, such as `grep -r … ~` or
-  `find ~ -name '*.log'`, and a search pattern whose `**` merely crosses it.
-- The tool's command name built while code runs (`'te' + 'legram-mcp'`, a name read from a
-  file or a variable); only names written out whole are seen.
-- The plugin's own files and Claude Code's settings files, which could switch the hooks off.
-- Scripts written to a file first and run later: file contents are not checked.
-- Programs outside the guard's list of programs that open files (for example `jq`, `vim`,
-  `git -C`), and text piped into a shell (`curl … | sh`).
-- Other programs running as your user, which can read the data folder directly.
-- A guard that does not answer within its 10-second limit, if Claude Code then runs the call.
-
-Keep an eye on what Claude runs, and do not leave it unattended with this plugin installed.
-
-**If the guard blocks wrongly or cannot start**, fix it from your own terminal, outside
-Claude: run the install command again, or remove the plugin with `--uninstall` (or
-`claude plugin uninstall telegram-mcp@telegram-mcp`) and install it again.
-
 ## What is not verified yet
 
-Some behaviour can only be checked in a real Claude Code client with a real account: the tool
-name prefix, the question box's answer in the terminal and in the desktop app, what Claude
-Code does when a hook times out, the Keychain prompt under `uvx`, the install and uninstall on
-a real machine, and that only you can answer the question box in every permission mode. Each
-is listed, with what has been checked so far, in
+Some behaviour can only be checked in a real Claude Code client on a real Mac with a real
+account: the tool name prefix, that the dialog appears in front within 2 seconds from the
+terminal and from the desktop app, the Keychain prompt under `uvx`, and the install and
+uninstall on a real machine. Each is listed, with what has been checked so far, in
 [docs/real-client-checks.md](docs/real-client-checks.md).
 
 ## Troubleshooting
 
-- **The first call is slow or blocked right after installing, with no network.** uv needs to
-  download Python and the pinned packages once. Connect, then run the install command again
-  (it prepares the guard hook) or any `telegram-mcp` command.
+- **The first call is slow right after installing, with no network.** uv needs to download
+  Python and the pinned packages once. Connect, then run the install command again (it
+  prepares them) or any `telegram-mcp` command.
+- **No dialog appears and writes are refused with "no confirmation dialog could be shown".**
+  The background process cannot reach your desktop, for example in a Claude Code session over
+  SSH. Use Claude Code on the Mac itself.
+- **The dialog appears behind other windows.** Please report it; the release check in
+  [docs/real-client-checks.md](docs/real-client-checks.md) holds a release when this happens.
+  An unanswered dialog still times out after 120 seconds, so nothing is sent unseen.
 - **macOS asks whether `python` may use the Keychain items.** The items were written by an
   earlier run of the tool, possibly under another Python that uv installed. Choose
   **Always Allow** for the tool to use them; with **Deny** the tool reports the Keychain as
@@ -294,8 +328,9 @@ is listed, with what has been checked so far, in
   `git config --global url."https://github.com/".insteadOf git@github.com:` (whether this is
   needed is not verified yet).
 - **Two Claude Code sessions at once** (say, the terminal and the desktop app) share one
-  Telegram connection through one background process; you do not need to close either. The
-  background process stops by itself after 10 minutes without calls.
+  Telegram connection through one background process, and their dialogs come one at a time;
+  you do not need to close either. The background process stops by itself after 10 minutes
+  without calls.
 - **Tools answer `no_session`.** You are not logged in, or the session was ended from another
   device: run `telegram-mcp login`.
 - **The install script refuses because of another marketplace named `telegram-mcp`.** You

@@ -1,4 +1,4 @@
-"""The install script `install.sh` (FR2.2, AC2.5 to AC2.7, NFR10, the guard warm-up).
+"""The install script `install.sh` (FR2.2, AC2.5 to AC2.7, NFR10, the package warm-up).
 
 Each test runs the script as a real process with PATH set to a folder of stub programs plus
 /usr/bin:/bin, so `osascript`, `sed` and `grep` are the system's own. The `claude` stub keeps
@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -23,6 +24,11 @@ from typing import Any
 import pytest
 
 SCRIPT = Path(__file__).resolve().parents[1] / "install.sh"
+_DEFAULT = re.search(r'^DEFAULT_TAG="(v[0-9.]+)"$', SCRIPT.read_text(), re.MULTILINE)
+assert _DEFAULT is not None
+DEFAULT_TAG = _DEFAULT[1]
+"""The tag the script installs with no --tag (test_release_version keeps it at the version)."""
+DEFAULT_VERSION = DEFAULT_TAG.lstrip("v")
 SYSTEM_PATH = "/usr/bin:/bin"
 REPO = "maksymskuibida/telegram-mcp"
 PLUGIN_ID = "telegram-mcp@telegram-mcp"
@@ -99,11 +105,11 @@ grep -qx "${{last#refs/tags/}}" "{root}/remote-tags" || exit 2
 exit 0
 """
 
-HOOK_RUN_STUB = """\
+UVX_STUB = """\
 #!/bin/sh
-printf '%s\\n' "$*" > "$CLAUDE_PLUGIN_ROOT/warmup-args"
-cat > "$CLAUDE_PLUGIN_ROOT/warmup-stdin"
-exit {status}
+# The warm-up's `uvx … telegram-mcp --version`: records its arguments, exits as told.
+printf '%s\\n' "$*" > "{root}/warmup-args"
+exit "$(cat "{root}/warmup-status" 2>/dev/null || echo 0)"
 """
 
 
@@ -149,7 +155,7 @@ class Rig:
         programs = {
             "uname": f"#!/bin/sh\necho {system}\n",
             "uv": "#!/bin/sh\nexit 0\n",
-            "uvx": "#!/bin/sh\nexit 0\n",
+            "uvx": UVX_STUB.format(root=self.root),
             "git": GIT_STUB.format(root=self.root),
             "claude": f"#!{sys.executable}\n"
             + CLAUDE_STUB.format(
@@ -161,9 +167,12 @@ class Rig:
                 (self.bin / name).unlink(missing_ok=True)
             else:
                 write_program(self.bin / name, text)
-        for version in ("0.1.0", "0.2.0"):
-            self.set_warmup_status(version, 0)
-        self.set_remote_tags("v0.1.0", "v0.2.0")
+        for version in ("0.1.0", "0.2.0", "0.3.0"):
+            plugin = self.cache / version
+            plugin.mkdir(parents=True, exist_ok=True)
+            (plugin / "constraints.txt").write_text("telethon==1.45.0\n")
+        self.set_warmup_status(0)
+        self.set_remote_tags("v0.1.0", "v0.2.0", "v0.3.0")
         self.set_state(markets=[], plugins=[])
 
     def set_remote_tags(self, *tags: str, unreachable: bool = False) -> None:
@@ -175,8 +184,12 @@ class Rig:
         calls = self.root / "git-calls"
         return calls.read_text().splitlines() if calls.exists() else []
 
-    def set_warmup_status(self, version: str, status: int) -> None:
-        write_program(self.cache / version / "hooks" / "run", HOOK_RUN_STUB.format(status=status))
+    def set_warmup_status(self, status: int) -> None:
+        (self.root / "warmup-status").write_text(f"{status}\n")
+
+    def warmup_args(self) -> str | None:
+        recorded = self.root / "warmup-args"
+        return recorded.read_text() if recorded.exists() else None
 
     def set_state(self, **state: Any) -> None:
         self.state_file.write_text(json.dumps(state))
@@ -291,18 +304,22 @@ def test_a_tag_that_is_not_a_release_tag_is_refused(rig: Rig, tag: str) -> None:
     assert rig.calls() == []
 
 
-def test_a_fresh_install_pins_the_default_tag_and_warms_the_guard_up(rig: Rig) -> None:
+def test_a_fresh_install_pins_the_default_tag_and_prepares_the_packages(rig: Rig) -> None:
     result = rig.run()
     assert result.returncode == 0, result.stderr
-    assert rig.changing_calls() == [install_call("v0.1.0")]
-    assert "telegram-mcp v0.1.0 is installed" in result.stdout
-    assert "The guard hook is ready." in result.stdout
-    plugin_folder = rig.cache / "0.1.0"
-    assert (plugin_folder / "warmup-args").read_text() == "guard\n"
-    assert (plugin_folder / "warmup-stdin").read_text() == "{}"
+    assert rig.changing_calls() == [install_call(DEFAULT_TAG)]
+    assert f"telegram-mcp {DEFAULT_TAG} is installed" in result.stdout
+    assert "with its MCP server." in result.stdout
+    assert "hooks" not in result.stdout  # FR3.1: the plugin has no hooks any more
+    assert "The plugin's packages are ready." in result.stdout
+    plugin_folder = rig.cache / DEFAULT_VERSION
+    assert rig.warmup_args() == (
+        f"--quiet --constraints {plugin_folder}/constraints.txt --from {plugin_folder} "
+        "telegram-mcp --version\n"
+    )
     assert f'--from "{plugin_folder}" telegram-mcp' in result.stdout
     assert "telegram-mcp login" in result.stdout
-    assert [m["ref"] for m in rig.state()["markets"]] == ["v0.1.0"]
+    assert [m["ref"] for m in rig.state()["markets"]] == [DEFAULT_TAG]
 
 
 def test_the_same_tag_again_changes_nothing_and_says_so(rig: Rig) -> None:
@@ -325,7 +342,7 @@ def test_a_newer_tag_removes_the_old_copy_then_installs_the_new_one(rig: Rig) ->
     state = rig.state()
     assert [m["ref"] for m in state["markets"]] == ["v0.2.0"]
     assert [p["version"] for p in state["plugins"]] == ["0.2.0"]
-    assert (rig.cache / "0.2.0" / "warmup-args").exists()
+    assert f"--from {rig.cache / '0.2.0'} " in (rig.warmup_args() or "")
 
 
 def test_a_move_checks_the_tag_on_github_before_removing_anything(rig: Rig) -> None:
@@ -368,15 +385,12 @@ def test_a_fresh_install_does_not_need_to_ask_github_first(rig: Rig) -> None:
 
 def test_a_warm_up_past_its_limit_is_ended_with_everything_it_started(rig: Rig) -> None:
     pid_file = rig.root / "slow-child.pid"
-    write_program(
-        rig.cache / "0.1.0" / "hooks" / "run",
-        f"#!/bin/sh\nsleep 30 &\necho $! > '{pid_file}'\nwait\n",
-    )
+    write_program(rig.bin / "uvx", f"#!/bin/sh\nsleep 30 &\necho $! > '{pid_file}'\nwait\n")
     started = time.monotonic()
     result = rig.run(env={"TELEGRAM_MCP_WARMUP_SECONDS": "2"})
     assert time.monotonic() - started < 20
     assert result.returncode == 0, result.stderr
-    assert "warning: the guard hook did not finish its first run" in result.stderr
+    assert "warning: preparing the plugin's packages did not finish" in result.stderr
     assert "Terminated" not in result.stderr + result.stdout
     child = int(pid_file.read_text())
     deadline = time.monotonic() + 5
@@ -396,11 +410,11 @@ def process_alive(pid: int) -> bool:
 def test_a_marketplace_at_the_tag_with_the_plugin_missing_installs_the_plugin_only(
     rig: Rig,
 ) -> None:
-    rig.set_state(markets=[github_market("v0.1.0")], plugins=[])
+    rig.set_state(markets=[github_market(DEFAULT_TAG)], plugins=[])
     result = rig.run()
     assert result.returncode == 0, result.stderr
     assert "the plugin is missing" in result.stdout
-    assert rig.changing_calls() == [install_call("v0.1.0")]
+    assert rig.changing_calls() == [install_call(DEFAULT_TAG)]
 
 
 @pytest.mark.parametrize(
@@ -464,17 +478,25 @@ def test_an_install_reported_done_but_not_at_the_tag_fails(rig: Rig) -> None:
     rig.update_state(lambda s: s.update(install_does_nothing=True))
     result = rig.run()
     assert result.returncode == 1
-    assert "not installed at v0.1.0" in result.stderr
-    assert not (rig.cache / "0.1.0" / "warmup-args").exists()
+    assert f"not installed at {DEFAULT_TAG}" in result.stderr
+    assert rig.warmup_args() is None
 
 
-def test_a_failing_guard_warm_up_only_warns(rig: Rig) -> None:
-    rig.set_warmup_status("0.1.0", 2)
+def test_a_failing_warm_up_only_warns(rig: Rig) -> None:
+    rig.set_warmup_status(2)
     result = rig.run()
     assert result.returncode == 0, result.stderr
-    assert "telegram-mcp v0.1.0 is installed" in result.stdout
-    assert "warning: the guard hook did not finish its first run (exit 2)" in result.stderr
-    assert rig.changing_calls() == [install_call("v0.1.0")]
+    assert f"telegram-mcp {DEFAULT_TAG} is installed" in result.stdout
+    assert "warning: preparing the plugin's packages did not finish (exit 2)" in result.stderr
+    assert rig.changing_calls() == [install_call(DEFAULT_TAG)]
+
+
+def test_a_missing_plugin_folder_only_warns(rig: Rig) -> None:
+    (rig.cache / DEFAULT_VERSION / "constraints.txt").unlink()
+    result = rig.run()
+    assert result.returncode == 0, result.stderr
+    assert "the plugin folder was not found" in result.stderr
+    assert rig.warmup_args() is None
 
 
 @pytest.mark.parametrize(

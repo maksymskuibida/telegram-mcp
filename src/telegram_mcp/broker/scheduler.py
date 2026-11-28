@@ -1,9 +1,10 @@
 """How the broker schedules Telegram calls: one line for writes, a few places for reads.
 
 Writes run one at a time, in the order they arrived, from one serving task. A write that has
-not started 40 s after its request reached the broker, or whose caller's connection has closed,
-leaves the line unsent. Nothing ever puts a write back into the line, so a write runs at most
-once. Reads never use the line; at most ten of them run against Telegram at once."""
+not started 40 s after it entered the line (right after the person's Allow), or whose caller's
+connection has closed, leaves the line unsent. Nothing ever puts a write back into the line,
+so a write runs at most once. Reads never use the line; at most ten of them run against
+Telegram at once."""
 
 from __future__ import annotations
 

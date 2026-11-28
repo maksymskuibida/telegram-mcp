@@ -13,15 +13,14 @@ from typing import Any
 import pytest
 
 from support.brokers import FakeClock, running_broker, subprocess_brokers
+from support.dialogs import FakeDialog
 from support.file_keyring import FileKeyring
-from support.flows import SEND, post_hook_input, pre_hook_input, question_from
 from support.rpc import RawClient
 from support.samples import ALICE, FAMILY, fake_secrets, sample_chats
 from support.standins import SAMPLE_ARGS, seeded_fake, stand_in_registry
 from telegram_mcp.broker.client import BrokerClient
 from telegram_mcp.gateway.fake import FakeGateway
 from telegram_mcp.gateway.models import TelegramError
-from telegram_mcp.hooks import approval_post, approval_pre
 from telegram_mcp.login import Terminal, login
 from telegram_mcp.paths import FixedPaths
 from telegram_mcp.session_commands import logout, status
@@ -30,6 +29,7 @@ from telegram_mcp.vault import SessionVault, StoredSession
 __all__ = ["subprocess_brokers"]
 
 TOOL_FILES = {"activity.log", "broker.err", "broker.lock", "broker.secret", "broker.sock"}
+SEND = "tg_messages_send"
 
 
 @pytest.fixture
@@ -41,14 +41,9 @@ def never_spawn() -> None:
     pytest.fail("the broker runs in this process")
 
 
-box_for = post_hook_input
-
-
-async def ask(hook: BrokerClient, args: dict[str, Any]) -> str:
-    return question_from(await approval_pre(pre_hook_input(args), hook))
-
-
-async def test_no_secret_reaches_any_file_log_or_result(paths: FixedPaths) -> None:
+async def test_no_secret_reaches_any_file_log_or_result(
+    paths: FixedPaths, dialog: FakeDialog
+) -> None:
     session = "1Bsecret-session-" + os.urandom(24).hex()
     api_hash = os.urandom(16).hex()
     login_gateway = FakeGateway(authorized=False, session_after_login=session)
@@ -77,26 +72,31 @@ async def test_no_secret_reaches_any_file_log_or_result(paths: FixedPaths) -> No
     results: list[Any] = []
     async with running_broker(paths, gateway, clock=clock) as broker:
         server = BrokerClient(paths, "mcp-server", client_name="claude-code", spawn=never_spawn)
-        hook = BrokerClient(paths, "approval-hook", spawn=never_spawn)
         results.append(await server.tool_call("tg_chats_list", {}))
         confirmed = {"chat": ALICE.id, "text": f"note: {api_hash[:6]} is not the hash"}
-        await approval_post(box_for(await ask(hook, confirmed), "Allow"), hook)
+        dialog.then("allow", "deny", "never")
         results.append(await server.tool_call(SEND, confirmed))
         denied = {"chat": FAMILY.id, "text": "denied one"}
-        await approval_post(box_for(await ask(hook, denied), "Deny"), hook)
         results.append(await server.tool_call(SEND, denied))
-        await ask(hook, {"chat": ALICE.id, "text": "left to expire"})
+        expiring = asyncio.ensure_future(
+            server.tool_call(SEND, {"chat": ALICE.id, "text": "left to expire"})
+        )
+        for _ in range(400):
+            if len(dialog.opened) == 3:
+                break
+            await asyncio.sleep(0.005)
         clock.advance(121)
-        broker.sweep_expired()
+        results.append(await expiring)
+        assert results[-1]["error"]["code"] == "timed_out"
         leaky = {"chat": ALICE.id, "text": "the error will quote secrets"}
-        await approval_post(box_for(await ask(hook, leaky), "Allow"), hook)
+        dialog.then("allow")
         gateway.script("send_text", error=TelegramError(f"FLOOD {session} {api_hash}"))
         results.append(await server.tool_call(SEND, leaky))
         assert results[-1]["error"]["code"] == "telegram_error"
         assert "[redacted]" in results[-1]["error"]["message"]
         socket_mode = stat.S_IMODE(paths.socket.stat().st_mode)
         await server.close()
-        await hook.close()
+        assert broker.gate.open_count() == 0
 
     assert socket_mode == 0o600
     written = {p.name: p for p in paths.data_dir.rglob("*")}
@@ -232,31 +232,23 @@ def with_secret(tool: str, args: dict[str, Any], secret: str) -> dict[str, Any]:
     return {k: (f"{v} {secret}" if k in text_fields else v) for k, v in args.items()}
 
 
-async def test_every_kind_logs_no_secret(paths: FixedPaths, fake_gateway: FakeGateway) -> None:
+async def test_every_kind_logs_no_secret(
+    paths: FixedPaths, fake_gateway: FakeGateway, dialog: FakeDialog
+) -> None:
     values = fake_secrets()
     SessionVault().save(StoredSession(values.session, values.api_id, values.api_hash))
     seeded_fake(fake_gateway)
     secret_text = f"{values.session} {values.api_hash}"
     fake_gateway.add_message(ALICE.id, f"a message holding {secret_text}")
+    dialog.default = "allow"
     async with running_broker(paths, fake_gateway, registry=stand_in_registry()):
-        approval_hook = await RawClient.connect(paths, client="approval-hook", client_name=None)
         server = await RawClient.connect(paths)
         for tool, sample in sorted(SAMPLE_ARGS.items()):
             args = with_secret(tool, sample, secret_text)
-            asked = await approval_hook.result("approval.check", {"tool": tool, "args": args})
-            assert asked["decision"] == "ask", (tool, asked)
-            answer = {
-                "question": asked["question"],
-                "options": asked["options"],
-                "option_descriptions": asked["option_descriptions"],
-                "multi_select": False,
-                "pick": "Allow",
-            }
-            await approval_hook.result("approval.answer", answer)
             done = await server.result("tool.call", {"tool": tool, "args": args})
             assert done["ok"] is True, (tool, done)
-        await approval_hook.close()
         await server.close()
+    assert len(dialog.opened) == len(SAMPLE_ARGS)
     for path in (paths.log, paths.diagnostics):
         content = path.read_text(encoding="utf-8")
         assert values.session not in content, path.name

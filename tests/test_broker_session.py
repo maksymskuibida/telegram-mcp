@@ -15,6 +15,7 @@ from typing import Any
 import pytest
 
 from support.brokers import FakeClock
+from support.dialogs import FakeDialog
 from support.memory_keyring import MemoryKeyring
 from support.rpc import RawClient
 from support.samples import ALICE, FAMILY, fake_secrets
@@ -35,7 +36,6 @@ from telegram_mcp.paths import FixedPaths
 from telegram_mcp.vault import SessionVault, StoredSession
 
 SEND = "tg_messages_send"
-DESCRIPTIONS = ["Send it", "Do not send"]
 ACCOUNT = "Test Person (@tester, id 4242)"
 
 
@@ -78,35 +78,18 @@ async def cli(paths: FixedPaths) -> RawClient:
     return await RawClient.connect(paths, client="cli", client_name=None)
 
 
-async def hook(paths: FixedPaths) -> RawClient:
-    return await RawClient.connect(paths, client="approval-hook", client_name=None)
-
-
-async def ask(client: RawClient, args: dict[str, Any]) -> dict[str, Any]:
-    result: dict[str, Any] = await client.result("approval.check", {"tool": SEND, "args": args})
-    return result
-
-
-async def relay(client: RawClient, question: str, pick: str = "Allow") -> str:
-    result = await client.result(
-        "approval.answer",
-        {
-            "question": question,
-            "options": ["Allow", "Deny"],
-            "option_descriptions": DESCRIPTIONS,
-            "multi_select": False,
-            "pick": pick,
-        },
+def send_call(client: RawClient, args: dict[str, Any]) -> asyncio.Task[Any]:
+    return asyncio.get_running_loop().create_task(
+        client.result("tool.call", {"tool": SEND, "args": args})
     )
-    return str(result["outcome"])
 
 
-async def confirm(paths: FixedPaths, args: dict[str, Any]) -> None:
-    approval_hook = await hook(paths)
-    asked = await ask(approval_hook, args)
-    assert asked["decision"] == "ask"
-    assert await relay(approval_hook, asked["question"]) == "confirmed"
-    await approval_hook.close()
+async def until(condition: Callable[[], bool]) -> None:
+    for _ in range(400):
+        if condition():
+            return
+        await asyncio.sleep(0.005)
+    pytest.fail("the condition did not hold in time")
 
 
 def log_entries(paths: FixedPaths) -> list[dict[str, Any]]:
@@ -290,13 +273,17 @@ async def test_telegram_and_the_keychain_failing_together_are_both_named(
 
 @pytest.mark.usefixtures("logged_in")
 async def test_from_the_moment_logout_arrives_every_call_is_refused(
-    start_broker: Callable[..., Any], paths: FixedPaths, fake_gateway: FakeGateway
+    start_broker: Callable[..., Any],
+    paths: FixedPaths,
+    fake_gateway: FakeGateway,
+    dialog: FakeDialog,
 ) -> None:
     fake_gateway.script("log_out", hang=True)
     await start_broker(logout_budget=1.0)
     server = await RawClient.connect(paths)
-    approval_hook = await hook(paths)
-    pending = await ask(approval_hook, {"chat": ALICE.id, "text": "asked before"})
+    dialog.then("manual")
+    pending = send_call(await RawClient.connect(paths), {"chat": ALICE.id, "text": "asked before"})
+    await until(lambda: len(dialog.opened) == 1)
     logout = asyncio.create_task((await cli(paths)).result("session.logout"))
     await wait_for_call(fake_gateway, "log_out")
     calls_before = len(fake_gateway.calls)
@@ -304,23 +291,32 @@ async def test_from_the_moment_logout_arrives_every_call_is_refused(
     listed = await server.result("tool.call", {"tool": "tg_chats_list", "args": {}})
     assert listed["ok"] is False
     assert listed["error"]["code"] == "no_session"
-    checked = await ask(approval_hook, {"chat": FAMILY.id, "text": "asked during"})
-    assert (checked["decision"], checked["code"]) == ("refuse", "no_session")
-    assert await relay(approval_hook, pending["question"]) == "unknown"
+    during = await server.result(
+        "tool.call", {"tool": SEND, "args": {"chat": FAMILY.id, "text": "asked during"}}
+    )
+    assert during["error"]["code"] == "no_session"
+    dialog.last.respond("allow")  # too late: the logout closed it
+    assert (await asyncio.wait_for(pending, 5))["error"]["code"] == "no_session"
+    assert dialog.last.closed
+    assert len(dialog.opened) == 1
     assert len(fake_gateway.calls) == calls_before
 
     result = await asyncio.wait_for(logout, 5)
     assert result["telegram_reason"] == "telegram_timeout"
     assert result["keychain_cleared"] is True
+    assert fake_gateway.sent == []
 
 
 @pytest.mark.usefixtures("logged_in")
 async def test_a_send_already_running_finishes_once_before_logout_starts(
-    start_broker: Callable[..., Any], paths: FixedPaths, fake_gateway: FakeGateway
+    start_broker: Callable[..., Any],
+    paths: FixedPaths,
+    fake_gateway: FakeGateway,
+    dialog: FakeDialog,
 ) -> None:
     await start_broker()
     args = {"chat": ALICE.id, "text": "in flight"}
-    await confirm(paths, args)
+    dialog.then("allow")
     release = asyncio.Event()
     entered = asyncio.Event()
     original = fake_gateway.send_text
@@ -350,22 +346,30 @@ async def test_a_send_already_running_finishes_once_before_logout_starts(
 
 
 @pytest.mark.usefixtures("logged_in")
-async def test_open_approvals_are_dropped_and_logged_as_expired(
-    start_broker: Callable[..., Any], paths: FixedPaths
+async def test_an_open_dialog_is_closed_by_a_logout_and_logged_dropped(
+    start_broker: Callable[..., Any],
+    paths: FixedPaths,
+    fake_gateway: FakeGateway,
+    dialog: FakeDialog,
 ) -> None:
-    await start_broker()
-    await confirm(paths, {"chat": ALICE.id, "text": "confirmed but unused"})
-    approval_hook = await hook(paths)
-    pending = await ask(approval_hook, {"chat": FAMILY.id, "text": "never answered"})
+    broker = await start_broker()
+    dialog.then("manual")
+    pending = send_call(
+        await RawClient.connect(paths), {"chat": FAMILY.id, "text": "never answered"}
+    )
+    await until(lambda: len(dialog.opened) == 1)
     await (await cli(paths)).result("session.logout")
+    assert (await asyncio.wait_for(pending, 5))["error"]["code"] == "no_session"
+    assert dialog.last.closed
+    assert broker.gate.open_count() == 0
     entries = log_entries(paths)
-    expired = [e for e in entries if e["result"] == "timed_out"]
-    assert sorted((e["event"], e["decision"]) for e in expired) == [
-        ("decision", "timed_out"),
-        ("result", None),
+    prompt = next(e for e in entries if e["event"] == "prompt")
+    dropped = [e for e in entries if e["event"] == "decision"]
+    assert [(e["approval_id"], e["decision"]) for e in dropped] == [
+        (prompt["approval_id"], "dropped")
     ]
-    assert pending["approval_id"] in {e["approval_id"] for e in expired}
-    assert entries[-1]["tool"] == "logout"
+    assert any(e["tool"] == "logout" for e in entries)
+    assert fake_gateway.sent == []
 
 
 @pytest.mark.usefixtures("logged_in")
@@ -452,13 +456,15 @@ async def test_a_keychain_locked_at_logout_calls_no_telegram_and_clears_nothing(
 
 @pytest.mark.usefixtures("logged_in")
 async def test_a_send_still_queued_when_logout_arrives_is_refused_not_sent(
-    start_broker: Callable[..., Any], paths: FixedPaths, fake_gateway: FakeGateway
+    start_broker: Callable[..., Any],
+    paths: FixedPaths,
+    fake_gateway: FakeGateway,
+    dialog: FakeDialog,
 ) -> None:
-    await start_broker()
+    broker = await start_broker()
     first = {"chat": ALICE.id, "text": "running"}
     queued = {"chat": FAMILY.id, "text": "queued"}
-    await confirm(paths, first)
-    await confirm(paths, queued)
+    dialog.then("allow", "allow")
     release = asyncio.Event()
     entered = asyncio.Event()
     original = fake_gateway.send_text
@@ -474,7 +480,7 @@ async def test_a_send_still_queued_when_logout_arrives_is_refused_not_sent(
     running = asyncio.create_task(servers[0].result("tool.call", {"tool": SEND, "args": first}))
     await asyncio.wait_for(entered.wait(), 2)
     waiting = asyncio.create_task(servers[1].result("tool.call", {"tool": SEND, "args": queued}))
-    await asyncio.sleep(0.05)  # the second send has used its approval and waits for the lock
+    await until(lambda: broker.writes.waiting == 1)  # allowed, used, waiting in the line
     logout = asyncio.create_task((await cli(paths)).result("session.logout"))
     await asyncio.sleep(0.05)
     release.set()
@@ -589,7 +595,6 @@ async def test_status_counts_the_claude_sessions_apart_from_other_connections(
 ) -> None:
     await start_broker()
     servers = [await RawClient.connect(paths) for _ in range(3)]
-    approval_hook = await hook(paths)
     command = await cli(paths)
     status = await command.result("broker.status")
     assert (status["mcp_clients"], status["clients"]) == (3, 3)
@@ -597,7 +602,6 @@ async def test_status_counts_the_claude_sessions_apart_from_other_connections(
     await asyncio.sleep(0.05)
     status = await command.result("broker.status")
     assert (status["mcp_clients"], status["clients"]) == (2, 2)
-    await approval_hook.close()
 
 
 def test_the_default_budgets_are_fifteen_and_thirty_seconds(paths: FixedPaths) -> None:

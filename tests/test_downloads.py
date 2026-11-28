@@ -19,6 +19,7 @@ from support.brokers import FakeClock
 from support.catalog import (
     PHOTO,
     PHOTO_BYTES,
+    Person,
     call,
     confirm,
     downloads,
@@ -240,16 +241,15 @@ async def test_a_download_does_not_delay_a_send(
 ) -> None:
     downloader = await RawClient.connect(paths)
     sender = await RawClient.connect(paths)
-    hook = await RawClient.connect(paths, client="approval-hook", client_name=None)
     try:
         world.script("download_part", delay=20)
         accepted = await asyncio.wait_for(download(downloader), 0.25)  # returns at once
         assert accepted["ok"] is True
         args = {"chat": FAMILY.id}
-        await confirm(hook, "tg_chats_leave", args)
+        await confirm(Person(paths), "tg_chats_leave", args)
         done = await asyncio.wait_for(call(sender, "tg_chats_leave", args), 0.25)
         assert done["ok"] is True
         assert (await finished(downloader, accepted))["state"] == "done"
     finally:
-        for client in (downloader, sender, hook):
+        for client in (downloader, sender):
             await client.close()

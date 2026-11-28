@@ -15,6 +15,7 @@ from typing import Any
 
 import pytest
 
+from support import asking
 from support.samples import fake_secrets, sample_chats
 from telegram_mcp.broker.lock import read_lock
 from telegram_mcp.broker.server import Broker
@@ -68,6 +69,7 @@ async def running_broker(
     try:
         yield broker
     finally:
+        await asking.forget_all()
         await broker.stop()
 
 
@@ -87,6 +89,7 @@ async def broker_starter(
     try:
         yield start
     finally:
+        await asking.forget_all()
         for broker in started:
             await broker.stop()
 

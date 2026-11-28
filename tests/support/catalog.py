@@ -1,18 +1,21 @@
 """A seeded fake account and a broker running the shipped catalogue, for the U4 tool tests.
 
-The broker is started with its default registry (every curated tool), the fake gateway, a fake
-clock and a sleep that steps that clock, so a flood wait never really waits."""
+The broker is started with its default registry (every curated tool), the fake gateway, the
+stand-in dialog, a fake clock and a sleep that steps that clock, so a flood wait or a dialog
+left open never really waits."""
 
 from __future__ import annotations
 
 import asyncio
 import json
 from collections.abc import AsyncIterator, Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from support import asking
 from support.brokers import FakeClock
 from support.rpc import RawClient
 from support.samples import ALICE, FAMILY, FORUM, NEWS, TEAM, fake_secrets, sample_chats
@@ -102,6 +105,7 @@ async def broker(paths: FixedPaths, world: FakeGateway, clock: FakeClock) -> Asy
     try:
         yield started
     finally:
+        await asking.forget_all()
         await started.stop()
 
 
@@ -114,51 +118,50 @@ async def claude(broker: Broker, paths: FixedPaths) -> AsyncIterator[RawClient]:
         await client.close()
 
 
+@dataclass(frozen=True)
+class Person:
+    """The person at the Mac, answering the broker's dialogs (see ``support.asking``)."""
+
+    paths: FixedPaths
+
+
 @pytest.fixture
-async def approval_hook(broker: Broker, paths: FixedPaths) -> AsyncIterator[RawClient]:
-    client = await RawClient.connect(paths, client="approval-hook", client_name=None)
-    try:
-        yield client
-    finally:
-        await client.close()
+def person(broker: Broker, paths: FixedPaths) -> Person:
+    return Person(paths)
 
 
-async def check(hook: RawClient, tool: str, args: dict[str, Any]) -> dict[str, Any]:
-    result: dict[str, Any] = await hook.result("approval.check", {"tool": tool, "args": args})
-    return result
+async def check(person: Person, tool: str, args: dict[str, Any]) -> dict[str, Any]:
+    """Make the call and wait for its dialog: ``ask`` while it is open, else the refusal."""
+    return await asking.ask(person.paths, tool, args)
 
 
-async def answer(hook: RawClient, asked: dict[str, Any], pick: str = "Allow") -> str:
-    result = await hook.result(
-        "approval.answer",
-        {
-            "question": asked["question"],
-            "options": asked["options"],
-            "option_descriptions": asked["option_descriptions"],
-            "multi_select": False,
-            "pick": pick,
-        },
-    )
-    return str(result["outcome"])
+async def answer(person: Person, asked: dict[str, Any], pick: str = "Allow") -> str:
+    """Press a button in the open dialog."""
+    return asking.press(asked, pick)
 
 
 async def call(client: RawClient, tool: str, args: dict[str, Any]) -> dict[str, Any]:
+    """The result of the call ``check`` started for these arguments, or a new call."""
+    started = await asking.result(tool, args)
+    if started is not None:
+        return started
     result: dict[str, Any] = await client.result("tool.call", {"tool": tool, "args": args})
     return result
 
 
-async def confirm(hook: RawClient, tool: str, args: dict[str, Any]) -> dict[str, Any]:
-    asked = await check(hook, tool, args)
+async def confirm(person: Person, tool: str, args: dict[str, Any]) -> dict[str, Any]:
+    """Make the call and press Allow in its dialog; ``call`` then returns what it did."""
+    asked = await check(person, tool, args)
     assert asked["decision"] == "ask", asked
-    assert await answer(hook, asked) == "confirmed"
+    assert await answer(person, asked) == "confirmed"
     return asked
 
 
 async def confirmed_run(
-    hook: RawClient, client: RawClient, tool: str, args: dict[str, Any]
+    person: Person, client: RawClient, tool: str, args: dict[str, Any]
 ) -> dict[str, Any]:
-    """Ask, Allow, call again: the way Claude Code runs a write."""
-    await confirm(hook, tool, args)
+    """Call, the dialog appears, the person presses Allow: how a write runs."""
+    await confirm(person, tool, args)
     return await call(client, tool, args)
 
 
@@ -236,4 +239,4 @@ def log_entries(paths: FixedPaths) -> list[dict[str, Any]]:
     return [json.loads(line) for line in paths.log.read_text(encoding="utf-8").splitlines()]
 
 
-Check = Callable[[RawClient, str, dict[str, Any]], Any]
+Check = Callable[[Person, str, dict[str, Any]], Any]

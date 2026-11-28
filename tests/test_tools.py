@@ -40,11 +40,11 @@ def test_the_catalogue_lists_its_32_tools_with_closed_schemas() -> None:
 def test_descriptions_say_what_confirms() -> None:
     send = SPECS[MESSAGES_SEND].description
     assert send.startswith(
-        "The first call never sends: it always comes back with an exact question for the "
-        "person. Ask it with AskUserQuestion exactly as given (question, options, "
-        "descriptions), then call this tool again with the same arguments; the message is "
-        "sent only after the person picks Allow."
+        "The person confirms every send in a dialog on their Mac: this call shows it and waits "
+        "for their answer (up to 2 minutes); the message is sent only after they press Allow. "
+        "Do not ask in the chat first, and call it once."
     )
+    assert "AskUserQuestion" not in send  # FR2.2: no question box in the chat
     listing = SPECS[CHATS_LIST].description
     assert "asks nothing" in listing
     assert "marks nothing as read" in listing

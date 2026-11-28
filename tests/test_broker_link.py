@@ -11,10 +11,11 @@ from pathlib import Path
 
 import pytest
 
+from support import asking
 from support.brokers import FakeClock, broker_starter, save_fake_session
 from support.rpc import RawClient
 from support.samples import fake_secrets
-from support.writes import check, hook, list_chats
+from support.writes import SEND, list_chats, send_args
 from telegram_mcp.broker.link import (
     LinkState,
     SessionRefused,
@@ -230,7 +231,7 @@ async def test_during_a_back_off_checks_refuse_at_once_and_the_change_is_reporte
         "retry_after": 1,
     }
     started = time.monotonic()
-    refused = await check(await hook(paths), "during the back-off")
+    refused = await asking.ask(paths, SEND, send_args("during the back-off"))
     assert time.monotonic() - started < 0.5
     assert (refused["decision"], refused["code"]) == ("refuse", "telegram_error")
     assert broker.gate.open_count() == 0

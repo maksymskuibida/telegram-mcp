@@ -10,9 +10,10 @@ from pathlib import Path
 
 import pytest
 
+from support import asking
 from support.brokers import FakeClock, broker_starter, save_fake_session
 from support.rpc import RawClient
-from support.writes import check, confirm, hook, list_chats, send
+from support.writes import SEND, confirm, list_chats, send, send_args
 from telegram_mcp.broker.server import Broker
 from telegram_mcp.gateway.fake import FakeGateway
 from telegram_mcp.gateway.models import FloodWait
@@ -105,7 +106,7 @@ async def test_a_check_waits_out_a_flood_wait_only_inside_its_10_second_budget(
 ) -> None:
     # The first lookup takes 4 s, so 6 s of the budget are left.
     fake_gateway.script("resolve_chat", delay=4, error=FloodWait(wait))
-    answer = await check(await hook(paths), "after a flood wait")
+    answer = await asking.ask(paths, SEND, send_args("after a flood wait"))
     if asked:
         assert answer["decision"] == "ask"
         assert fake_gateway.call_names().count("resolve_chat") == 2
@@ -118,10 +119,10 @@ async def test_a_check_waits_out_a_flood_wait_only_inside_its_10_second_budget(
 async def test_a_write_answers_a_flood_wait_at_once_and_logs_it_with_its_approval(
     broker: Broker, paths: FixedPaths, fake_gateway: FakeGateway, clock: FakeClock
 ) -> None:
-    approval_id = await confirm(paths, "throttled")
     fake_gateway.script("send_text", error=FloodWait(25))
-    server = await RawClient.connect(paths)
     before, started = clock.now, time.monotonic()
+    approval_id = await confirm(paths, "throttled")
+    server = await RawClient.connect(paths)
     refused = await send(server, "throttled")
     assert time.monotonic() - started < 1
     assert clock.now == before

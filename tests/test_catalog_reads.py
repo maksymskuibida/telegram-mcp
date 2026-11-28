@@ -9,7 +9,8 @@ from typing import Any
 
 import pytest
 
-from support.catalog import BOB, CAROL, CLUB, ME, ROBOT, TEAM_PINNED, call, check
+from support.catalog import BOB, CAROL, CLUB, ME, ROBOT, TEAM_PINNED, Person, call, check
+from support.dialogs import FakeDialog
 from support.rpc import RawClient
 from support.samples import ALICE, FAMILY, FORUM, NEWS, TEAM
 from telegram_mcp.broker.server import Broker
@@ -52,19 +53,21 @@ READS: list[tuple[str, dict[str, Any]]] = [
 
 @pytest.mark.parametrize(("tool", "args"), READS, ids=[r[0] for r in READS])
 async def test_every_read_asks_nothing_stores_nothing_and_marks_nothing(
-    approval_hook: RawClient,
+    person: Person,
     claude: RawClient,
     broker: Broker,
     world: FakeGateway,
+    dialog: FakeDialog,
     tool: str,
     args: dict[str, Any],
 ) -> None:
     world.add_message(ALICE.id, "unread one")
-    assert (await check(approval_hook, tool, args))["decision"] == "allow"
+    assert (await check(person, tool, args))["decision"] == "allow"
     data = await ok(claude, tool, args)
     assert data["telegram_content_fields"]
     assert world.read_acknowledgements() == []
     assert broker.gate.open_count() == 0
+    assert dialog.opened == []
 
 
 async def test_folders_list_the_main_list_and_the_archive_first(claude: RawClient) -> None:

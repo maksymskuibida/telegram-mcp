@@ -1,13 +1,13 @@
 {
   "name": "telegram-mcp",
-  "description": "The telegram-mcp plugin: your own Telegram account in Claude Code, with a confirmation for every message sent.",
+  "description": "The telegram-mcp plugin: your own Telegram account in Claude Code, with every write confirmed by you in a dialog on your Mac.",
   "owner": { "name": "maksymskuibida", "url": "https://github.com/maksymskuibida" },
   "plugins": [
     {
       "name": "telegram-mcp",
       "source": "./",
-      "version": "0.1.0",
-      "description": "Use your own Telegram account from Claude Code, confirming every message sent."
+      "version": "0.2.0",
+      "description": "Use your own Telegram account from Claude Code, confirming every write in a dialog on your Mac."
     }
   ]
 }

@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import io
-import json
 import os
 import socket
 import subprocess
@@ -15,7 +13,7 @@ from typing import Any
 
 import pytest
 
-from telegram_mcp import cli
+from telegram_mcp import __version__, cli
 
 
 @pytest.fixture(autouse=True)
@@ -38,7 +36,6 @@ def test_every_command_checks_the_platform_first(
         ["logout"],
         ["status"],
         ["log"],
-        ["hook", "approval-pre"],
     )
     for command in commands:
         with pytest.raises(SystemExit) as exited:
@@ -47,54 +44,38 @@ def test_every_command_checks_the_platform_first(
     assert capsys.readouterr().err.count("telegram-mcp runs on macOS only") == len(commands)
 
 
-def test_the_umask_is_private_after_start(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    monkeypatch.setattr(sys, "stdin", io.StringIO("{}"))
-    assert cli.main(["hook", "approval-post"]) == 0
+def test_the_umask_is_private_after_start(capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(["log"]) == 0
     current = os.umask(0o077)
     assert current == 0o077
-    assert json.loads(capsys.readouterr().out) == {}
+    assert "Nothing has been logged yet" in capsys.readouterr().out
 
 
-def test_unknown_commands_and_hook_names_are_refused(capsys: pytest.CaptureFixture[str]) -> None:
-    for argv in (["logoff"], ["logout", "--force"], ["hook", "nope"], ["hook", "Guard"], []):
+def test_unknown_commands_and_the_removed_hook_command_are_refused(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # FR2.2, FR3.1: the hook command is gone with the question box and the guard.
+    removed = (["hook", "approval-pre"], ["hook", "approval-post"], ["hook", "guard"])
+    for argv in (["logoff"], ["logout", "--force"], *removed, []):
         with pytest.raises(SystemExit) as exited:
             cli.main(argv)
         assert exited.value.code == 2
     with pytest.raises(SystemExit) as shown:
         cli.main(["--version"])
     assert shown.value.code == 0
-    assert "telegram-mcp 0.1.0" in capsys.readouterr().out
-
-
-def test_the_guard_hook_name_is_accepted(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    call = {"tool_name": "Bash", "tool_input": {"command": "telegram-mcp log"}}
-    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(call)))
-    assert cli.main(["hook", "guard"]) == 0
-    answer = json.loads(capsys.readouterr().out)
-    assert answer["hookSpecificOutput"]["permissionDecision"] == "deny"
-    monkeypatch.setattr(
-        sys, "stdin", io.StringIO('{"tool_name": "Bash", "tool_input": {"command": "ls"}}')
-    )
-    assert cli.main(["hook", "guard"]) == 0
-    assert json.loads(capsys.readouterr().out) == {}
+    assert f"telegram-mcp {__version__}" in capsys.readouterr().out
 
 
 def test_the_module_runs_as_a_program(home: Path) -> None:
     result = subprocess.run(
-        [sys.executable, "-m", "telegram_mcp.cli", "hook", "approval-pre"],
-        input="not json",
+        [sys.executable, "-m", "telegram_mcp.cli", "--version"],
         capture_output=True,
         text=True,
         check=False,
         timeout=30,
     )
     assert result.returncode == 0
-    answer = json.loads(result.stdout)
-    assert answer["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert result.stdout.strip() == f"telegram-mcp {__version__}"
 
 
 @pytest.mark.parametrize(

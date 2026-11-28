@@ -1,20 +1,21 @@
 """The ConnectionBroker (`telegram-mcp broker`): the one process that holds the Telegram
-connection, the approvals and the activity log.
+connection, the approvals, the confirmation dialogs and the activity log.
 
-Every tool call and approval check runs its checks in one fixed order: authenticated
-connection, client allowed for writes, vault and session, kind, arguments and digest, the
-Telegram connection, then either the chat lookup and the question (approval.check) or, for a
-write, the room in the write line, the single use of a confirmed approval and the send.
+Every tool call runs its checks in one fixed order: authenticated connection, client allowed
+for writes, vault and session, kind, arguments and digest, the Telegram connection; then, for a
+write or a mark, a remembered Deny or timeout, the description of the call (inside the 10 s
+check budget), the room in the write line, and the person's answer in the broker's own dialog
+(FR1.1, FR1.2). Only an Allow from that dialog confirms the approval, and the same call uses it
+at once and enters the write line. No socket method confirms anything (FR2.1).
 
-A write's approval is used when the write enters the write line. Every refusal before that
-keeps the approval; whatever happens after it (dropped unsent, flood wait, timeout, sent), the
-approval is spent and the write is never sent again. Reads, checks, answers and status never
-wait for the write line.
+Whatever happens after the approval is used (dropped unsent, flood wait, timeout, sent), it is
+spent and the write is never sent again. Reads and status never wait for a dialog or the write
+line.
 
 The broker stops by itself after ten minutes with no request, never while a request runs, and
 replaces its secret every hour.
 
-What a tool does is its registered action (actions.py); the order, the question, the
+What a tool does is its registered action (actions.py); the order, the dialog, the
 confirmation and the log belong to the broker alone (U2's BR10 to BR15)."""
 
 from __future__ import annotations
@@ -23,9 +24,9 @@ import asyncio
 import contextlib
 import hmac
 import os
-import re
 import signal
 import stat
+import sys
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
@@ -67,14 +68,22 @@ from telegram_mcp.broker.transfers import (
     TransferQueue,
     TransferState,
 )
+from telegram_mcp.confirm.dialog import ConfirmationDialog, WindowDialog
+from telegram_mcp.confirm.queue import (
+    ConfirmationQueue,
+    DialogRefused,
+    DialogRequest,
+    DialogResult,
+)
 from telegram_mcp.consent import (
+    DECLINED_ALL_MESSAGE,
+    DECLINED_MESSAGE,
+    TIMED_OUT_MESSAGE,
     ActionKind,
-    Allow,
-    ApprovalStatus,
     Ask,
     ConsentGate,
-    Decision,
     DigestError,
+    Outcome,
     PendingApproval,
     Refuse,
     canonical_digest,
@@ -98,7 +107,13 @@ from telegram_mcp.gateway.models import (
 )
 from telegram_mcp.gateway.protocol import GatewayFactory, TelegramGateway
 from telegram_mcp.paths import FixedPaths
-from telegram_mcp.prompts import NOT_ALLOWED_MESSAGE, PromptError, PromptFields, TopicRef
+from telegram_mcp.prompts import (
+    NOT_ALLOWED_MESSAGE,
+    PromptError,
+    PromptFields,
+    TopicRef,
+    render_dialog,
+)
 from telegram_mcp.settings import Settings, SettingsError
 from telegram_mcp.tools import ASK_AGAIN, InvalidArguments, NeedsChoice
 from telegram_mcp.vault import (
@@ -119,23 +134,45 @@ SECRET_ROTATION_SECONDS = 3600.0
 READ_ANSWER_LIMIT_SECONDS = 70.0
 LONGEST_READ_FLOOD_WAIT_SECONDS = 30
 STREAM_LIMIT = 2**20
-CLIENT_KINDS = ("mcp-server", "approval-hook", "cli")
+CLIENT_KINDS = ("mcp-server", "cli")
+OLD_HOOK_CLIENT = "approval-hook"
+"""The removed question-box hook's kind; an old plugin's hook is refused at hello (FR2.3)."""
 SESSION_CLIENT = "mcp-server"
 CLAUDE_CODE = "claude-code"
 PRIVATE_FILE = 0o600
 PRIVATE_FOLDER = 0o700
 FAKE_GATEWAY_ENV = "TELEGRAM_MCP_TEST_FAKE_GATEWAY"
+TEST_DIALOG_ENV = "TELEGRAM_MCP_TEST_DIALOG_COMMAND"
+"""Test runs only: a script that stands in for the dialog helper (see ``default_dialog``)."""
+DEFAULT_CLIENT_LIMIT_MS = 100_000_000
+"""Claude Code's default MCP tool-call limit (MCP_TOOL_TIMEOUT), used when the MCP server sent
+none at hello."""
 REMEMBERED = ("declined", "timed_out")
-_GIVEN_ID = re.compile(r"^\[tg-([^\]\s]{1,32})\]")
+RESULT_DECISIONS: dict[DialogResult, DecisionKind] = {
+    DialogResult.ALLOW: "allowed",
+    DialogResult.DENY: "declined",
+    DialogResult.DENY_ALL: "declined_all",
+    DialogResult.TIMED_OUT: "timed_out",
+    DialogResult.DROPPED: "dropped",
+    DialogResult.UNAVAILABLE: "unavailable",
+}
+DECLINES: dict[DialogResult, Outcome] = {
+    DialogResult.DENY: "declined",
+    DialogResult.DENY_ALL: "declined_all",
+    DialogResult.TIMED_OUT: "timed_out",
+}
 
 MESSAGES = {
     "no_session": "Not logged in: run `telegram-mcp login` in a terminal.",
     "keychain_locked": (
         "The macOS Keychain is locked (or refused access); unlock it and try again."
     ),
-    "needs_confirmation": (
-        "This action needs the person's confirmation; call it again so the confirmation "
-        "hook can ask."
+    "old_hook": (
+        "this telegram-mcp plugin and its background process do not match; reinstall the plugin"
+    ),
+    "no_dialog": (
+        "Nothing was done: no confirmation dialog could be shown on this Mac (writes need the "
+        "person's logged-in desktop session, not SSH)."
     ),
     "unsupported_client": (
         "This client cannot show confirmation prompts; this action is not supported here."
@@ -156,7 +193,7 @@ MESSAGES = {
     ),
     "line_full": "Not sent: too many sends waiting; try again in a moment.",
     "prompt_log_failed": (
-        "Nothing was prepared: the confirmation question could not be written to the activity log."
+        "Nothing was done: the confirmation could not be written to the activity log."
     ),
     "forum_needs_topic": (
         "This chat is a forum group: name one topic with topic_id. tg_topics_list lists its "
@@ -170,6 +207,7 @@ MESSAGES = {
 }
 MARK_NOTES = {
     "declined": "not marked: the person declined",
+    "declined_all": "not marked: the person declined all waiting confirmations",
     "timed_out": "not marked: the person did not answer in time",
     "client": "marking is not supported in this client",
     "empty": "not marked: no messages were returned",
@@ -179,7 +217,6 @@ ASK_AGAIN_CONTENT = {
     "ask_again_refused": "ask again refused: asked too often",
     "ask_again_unneeded": "ask again: nothing to reopen",
 }
-UNUSED_CONTENT = "allowed but not used within 60 s"
 TRANSFER_RESULTS = {
     "outcome_unknown": "outcome_unknown",
     "stalled": "telegram_timeout",
@@ -224,9 +261,6 @@ class ToolFailure(Exception):
             error["retry_after"] = self.retry_after
         return {"ok": False, "error": error}
 
-    def as_refusal(self) -> dict[str, Any]:
-        return _refusal(self.code, self.message, self.retry_after)
-
 
 @dataclass(eq=False)
 class Connection:
@@ -241,6 +275,9 @@ class Connection:
     """When the request being served reached the broker."""
     activity_before: datetime | None = None
     """The broker's last activity before that request arrived."""
+    client_limit: float = DEFAULT_CLIENT_LIMIT_MS / 1000
+    """The AI client's limit for one tool call, in seconds, as the MCP server said at hello
+    (NFR2)."""
 
     @property
     def label(self) -> str:
@@ -299,6 +336,7 @@ class Broker:
         status_budget: float = STATUS_BUDGET_SECONDS,
         logout_budget: float = LOGOUT_BUDGET_SECONDS,
         sleep: Sleep = asyncio.sleep,
+        dialog: ConfirmationDialog | None = None,
     ) -> None:
         self.paths = paths
         self.check_budget = check_budget
@@ -320,6 +358,11 @@ class Broker:
         )
         self.writes = WriteLine(clock=clock, on_drop=self._write_dropped)
         self.reads = ReadPlaces()
+        # The dialog's limits are measured on ``clock``; its few-millisecond polls wait in real
+        # time, so a test's stepping ``sleep`` never runs a dialog's 120 s out by itself.
+        self.confirmations = ConfirmationQueue(
+            dialog if dialog is not None else default_dialog(paths), clock=clock
+        )
         self.transfers = TransferQueue(
             clock=clock,
             sleep=sleep,
@@ -349,10 +392,9 @@ class Broker:
         self._exit_when_idle = False
         self._last_activity = clock()
         self.running_requests = 0
+        # No method confirms a write: the broker asks the person itself (FR2.1).
         self._handlers: dict[str, Handler] = {
             "tool.call": self._tool_call,
-            "approval.check": self._approval_check,
-            "approval.answer": self._approval_answer,
             "broker.status": self._status,
             "broker.stop": self._stop_request,
             "session.logout": self._logout,
@@ -429,6 +471,7 @@ class Broker:
         if server is not None:
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(server.wait_closed(), DISCONNECT_LIMIT_SECONDS)
+        await self.confirmations.close()  # every open dialog closes; nothing it held is sent
         await self.transfers.close()  # before the write line, so a final send can finish
         await self.writes.close()
         await self.link.close(DISCONNECT_LIMIT_SECONDS)
@@ -527,6 +570,9 @@ class Broker:
         ):
             return jsonrpc.error_message(request.id, jsonrpc.BAD_SECRET, "bad_secret"), True
         client = params.get("client")
+        if client == OLD_HOOK_CLIENT:
+            reply = jsonrpc.error_message(request.id, jsonrpc.INVALID_REQUEST, MESSAGES["old_hook"])
+            return reply, True
         if client not in CLIENT_KINDS:
             message = "unknown client kind"
             return jsonrpc.error_message(request.id, jsonrpc.INVALID_REQUEST, message), True
@@ -535,6 +581,9 @@ class Broker:
         connection.package_version = _text_or_none(params.get("package_version"))
         connection.client_name = _text_or_none(params.get("client_name"))
         connection.client_version = _text_or_none(params.get("client_version"))
+        limit_ms = params.get("client_limit_ms")
+        if isinstance(limit_ms, int) and not isinstance(limit_ms, bool) and limit_ms > 0:
+            connection.client_limit = limit_ms / 1000
         result = {"broker_version": __version__, "pid": os.getpid()}
         return jsonrpc.result_message(request.id, result), False
 
@@ -647,57 +696,16 @@ class Broker:
         if removed:
             self.diagnostics.write(f"removed {len(removed)} leftover partial download file(s)")
 
-    # approval.check -------------------------------------------------------------------------
+    # Asking the person (FR1) -------------------------------------------------------------------
 
-    async def _approval_check(self, connection: Connection, params: dict[str, Any]) -> Any:
-        if self._logging_out:
-            return _refusal("no_session", MESSAGES["no_session"])
-        try:
-            async with asyncio.timeout(self.check_budget):
-                return await self._decide(connection, params)
-        except TimeoutError:
-            return _refusal("telegram_timeout", MESSAGES["telegram_timeout"])
-        except ToolFailure as failure:
-            return failure.as_refusal()
-
-    async def _decide(self, connection: Connection, params: dict[str, Any]) -> dict[str, Any]:
-        arrived = self._arrival(connection)
-        stored = await self._session()
-        tool = params.get("tool")
-        action = self.registry.get(tool) if isinstance(tool, str) else None
-        if action is None:
-            raise ToolFailure.fixed("not_found", "not_found_tool")
-        decl = action.decl
-        if decl.kind is ActionKind.READ and not decl.marks_read_option:
-            return {"decision": "allow"}
-        raw, ask_again = _split_ask_again(params.get("args"))
-        args, digest = _validated(action, raw)
-        kind = self.gate.effective_kind(action.tool, args)
-        if kind is ActionKind.READ:
-            return {"decision": "allow"}
-        refusal = self.gate.row_refusal(action.tool)
-        if refusal is not None:
-            return _refusal(refusal.code, refusal.message)
-        gateway = await self._open_gateway(stored)
-        decision: Decision
-        if kind is ActionKind.MARK:
-            decision = await self._decide_mark(
-                connection, action, gateway, args, digest, ask_again, arrived
-            )
-        else:
-            found = self._gate_lookup(connection, action.tool, digest, ask_again)
-            if found is None:
-                fields = await self._describe(action, gateway, args, arrived)
-                found = self.gate.check(action.tool, digest, fields)
-            decision = found
-        return self._answer_decision(connection, action.tool, digest, decision)
-
-    def _gate_lookup(
+    def _refuse_remembered(
         self, connection: Connection, tool: str, digest: str, ask_again: bool
-    ) -> Decision | None:
+    ) -> Refuse | None:
+        """A remembered Deny or timeout, the same call already waiting, or ten open
+        confirmations: the refusal the call gets with no dialog (FR1.5, FR1.6.3)."""
         decision = self.gate.lookup(tool, digest, ask_again=ask_again)
         self._log_gate_events(connection)
-        return decision
+        return decision if isinstance(decision, Refuse) else None
 
     async def _describe(
         self,
@@ -706,11 +714,97 @@ class Broker:
         args: dict[str, Any],
         arrived: datetime,
     ) -> PromptFields:
-        """The tool's describer, inside the check budget; any failure refuses (BR11.7). A
-        flood wait is waited out once, and only when it fits in what is left of the budget."""
-        return await self._within_budget(
-            arrived, lambda: self._describe_once(action, gateway, args)
+        """The tool's describer, inside the 10 s check budget; any failure refuses (BR11.7).
+        A flood wait is waited out once, and only when it fits in what is left of the
+        budget."""
+        return await self._budgeted(
+            self._within_budget(arrived, lambda: self._describe_once(action, gateway, args))
         )
+
+    async def _budgeted[T](self, call: Awaitable[T]) -> T:
+        """The Telegram reads that describe a call share one check budget."""
+        try:
+            async with asyncio.timeout(self.check_budget):
+                return await call
+        except TimeoutError as error:
+            raise ToolFailure.fixed("telegram_timeout") from error
+
+    async def _ask_person(
+        self,
+        connection: Connection,
+        tool: str,
+        digest: str,
+        fields: PromptFields,
+        *,
+        mark_upto: int | None = None,
+    ) -> PendingApproval:
+        """Prepare the approval, log its prompt, show the dialog and wait for the person.
+        Returns the confirmed approval, which the caller uses at once; every other outcome
+        raises the ToolFailure Claude is told (FR1.2, FR1.4, FR1.5, FR1.6.4, FR1.7, FR1.9)."""
+        decision = self.gate.check(tool, digest, fields, mark_upto=mark_upto)
+        if isinstance(decision, Refuse):
+            raise ToolFailure(decision.code, decision.message)
+        if not isinstance(decision, Ask):  # a read: never reaches here
+            raise ToolFailure("not_allowed", NOT_ALLOWED_MESSAGE)
+        approval = decision.approval
+        try:
+            content = render_dialog(fields, now=self._clock())
+            self._log_approval(connection, "prompt", approval, None, strict=True)
+        except PromptError as error:
+            self.gate.withdraw(approval.id)
+            raise ToolFailure(error.code, error.message) from error
+        except OSError as error:
+            # BR15.1: a confirmation that cannot be logged is never shown.
+            self.gate.withdraw(approval.id)
+            raise ToolFailure("telegram_error", MESSAGES["prompt_log_failed"]) from error
+        request = DialogRequest(
+            content=content,
+            arrived_at=self._arrival(connection),
+            client_limit=connection.client_limit,
+            is_open=connection.is_open,
+        )
+        try:
+            result = await self.confirmations.ask(request)
+        except DialogRefused as refused:
+            self.gate.withdraw(approval.id)
+            raise ToolFailure("telegram_error", refused.message) from refused
+        except BaseException:
+            self.gate.withdraw(approval.id)  # cancelled: the caller is gone
+            raise
+        return self._settle(connection, approval, result)
+
+    def _settle(
+        self, connection: Connection, approval: PendingApproval, result: DialogResult
+    ) -> PendingApproval:
+        """Tell the gate what the person did and log it (FR1.9)."""
+        self._log_approval(connection, "decision", approval, RESULT_DECISIONS[result])
+        if result is DialogResult.ALLOW:
+            confirmed = self.gate.confirm(approval.id)
+            if confirmed is None:  # withdrawn meanwhile (a logout): nothing runs
+                raise ToolFailure.fixed("no_session")
+            return confirmed
+        failure: ToolFailure
+        outcome = DECLINES.get(result)
+        if outcome is not None:
+            self.gate.decline(approval.id, outcome)
+            failure = _declined(outcome)
+        else:
+            self.gate.withdraw(approval.id)
+            if self._logging_out:
+                failure = ToolFailure.fixed("no_session")
+            elif result is DialogResult.DROPPED:
+                failure = ToolFailure("timed_out", TIMED_OUT_MESSAGE)
+            else:
+                failure = ToolFailure("telegram_error", MESSAGES["no_dialog"])
+        failure.approval = approval
+        raise failure
+
+    def _use(self, tool: str, digest: str) -> PendingApproval:
+        """Use the approval the person just allowed; it is spent from here on."""
+        approval = self.gate.consume(tool, digest)
+        if approval is None:  # confirm and consume run with nothing awaited in between
+            raise ToolFailure.fixed("no_session")
+        return approval
 
     async def _within_budget[T](self, arrived: datetime, call: Callable[[], Awaitable[T]]) -> T:
         """A Telegram read made by a check. A flood wait is waited out once, and only when it
@@ -771,48 +865,29 @@ class Broker:
             return ToolFailure("telegram_error", f"Telegram refused a lookup: {reason}.")
         return ToolFailure.fixed("telegram_error", "describe_failed")
 
-    async def _decide_mark(
+    async def _mark_target(
         self,
         connection: Connection,
-        action: ConsentAction,
         gateway: TelegramGateway,
         args: dict[str, Any],
-        digest: str,
-        ask_again: bool,
-        arrived: datetime,
-    ) -> Decision:
-        """BR13.2, BR13.4, BR13.5, BR13.7: one forum topic at a time, the unread check, then
-        allow with nothing unread or one question."""
+    ) -> tuple[ChatRef, int | None]:
+        """BR13.4: the chat to mark, inside the check budget; a forum one topic at a time."""
         chat_id = int(args["chat"])
-        chat = await self._within_budget(arrived, lambda: self._resolve(gateway, chat_id))
+        arrived = self._arrival(connection)
+        chat = await self._budgeted(
+            self._within_budget(arrived, lambda: self._resolve(gateway, chat_id))
+        )
         topic_id = args.get("topic_id")
         _check_forum(chat, topic_id)
-        decision = self._gate_lookup(connection, action.tool, digest, ask_again)
-        if (
-            isinstance(decision, Refuse)
-            and decision.code in REMEMBERED
-            and action.decl.marks_read_option
-        ):
-            return Allow()  # the read runs without marking (BR13.7)
-        if decision is not None:
-            return decision
-        state = await self._unread(gateway, chat.id, topic_id)
-        topic = TopicRef(topic_id, state.topic_title or "") if topic_id is not None else None
-        fields = PromptFields(
-            action="mark", tool=action.tool, chat=chat, unread=state.unread, topic=topic
-        )
-        return self.gate.mark_check(action.tool, digest, fields, state.newest_id)
+        return chat, topic_id
 
     async def _unread(
-        self, gateway: TelegramGateway, chat_id: int, topic_id: int | None, *, bounded: bool = False
+        self, gateway: TelegramGateway, chat_id: int, topic_id: int | None
     ) -> UnreadState:
-        """The unread check; any failure refuses and marks nothing (BR13.5). ``bounded`` puts
-        it under the 30 s Telegram timeout (at tool.call; approval.check has its budget)."""
+        """The unread check, under the 30 s Telegram timeout; any failure refuses and marks
+        nothing (BR13.5)."""
         try:
-            if bounded:
-                async with asyncio.timeout(self.call_limit):
-                    state = await gateway.unread_state(chat_id, topic_id)
-            else:
+            async with asyncio.timeout(self.call_limit):
                 state = await gateway.unread_state(chat_id, topic_id)
         except (GatewayTimeout, TimeoutError) as error:
             raise ToolFailure.fixed("telegram_timeout", "unread_timeout") from error
@@ -824,77 +899,6 @@ class Broker:
         if not _well_formed(state):
             raise ToolFailure.fixed("telegram_error", "unread_malformed")
         return state
-
-    def _answer_decision(
-        self, connection: Connection, tool: str, digest: str, decision: Decision
-    ) -> dict[str, Any]:
-        if isinstance(decision, Allow):
-            return {"decision": "allow"}
-        if isinstance(decision, Ask):
-            approval = decision.approval
-            try:
-                self._log_approval(connection, "prompt", approval, None, strict=True)
-            except OSError:
-                # BR15.1: a question that cannot be logged is never asked.
-                self.gate.withdraw(approval.id)
-                return _refusal("telegram_error", MESSAGES["prompt_log_failed"])
-            return {
-                "decision": "ask",
-                "approval_id": approval.id,
-                "question": approval.question,
-                "options": list(approval.options),
-                "option_descriptions": list(approval.option_descriptions),
-                "multi_select": False,
-            }
-        if decision.code in REMEMBERED:
-            remembered = self.gate.recent_outcome(digest)
-            self._log_entry(
-                connection.label,
-                "result",
-                tool,
-                decision.code,
-                approval_id=remembered.approval_id if remembered is not None else None,
-            )
-        return _refusal(decision.code, decision.message)
-
-    # approval.answer ------------------------------------------------------------------------
-
-    async def _approval_answer(self, connection: Connection, params: dict[str, Any]) -> Any:
-        if self._logging_out:
-            return {"outcome": "unknown"}
-        question, pick = params.get("question"), params.get("pick")
-        options = _text_list(params.get("options"))
-        descriptions = _text_list(params.get("option_descriptions"))
-        multi_select = params.get("multi_select")
-        if (
-            not isinstance(question, str)
-            or not isinstance(pick, str)
-            or options is None
-            or not isinstance(multi_select, bool | None)
-        ):
-            return {"outcome": "unknown"}
-        answer = self.gate.answer(
-            question,
-            options,
-            pick,
-            option_descriptions=descriptions,
-            multi_select=multi_select,
-            from_hook=connection.client == "approval-hook",
-        )
-        if answer.approval is not None:
-            decision: DecisionKind = "allowed" if answer.outcome == "confirmed" else "declined"
-            self._log_approval(connection, "decision", answer.approval, decision)
-        else:
-            # BR12.3, BR15.1: an unknown pick confirms nothing and is logged with the id given.
-            given = _GIVEN_ID.match(question)
-            self._log_entry(
-                connection.label,
-                "decision",
-                "approval.answer",
-                "not_found",
-                approval_id=given[1] if given else None,
-            )
-        return {"outcome": str(answer.outcome)}
 
     # tool.call -------------------------------------------------------------------------------
 
@@ -934,7 +938,7 @@ class Broker:
                 return await self._run_local(action, args), None
             gateway = await self._open_gateway(stored)
             return await self._run_read(connection, action, gateway, args), None
-        raw, _ = _split_ask_again(raw)  # ask_again never changes what runs (BR12.5)
+        raw, ask_again = _split_ask_again(raw)  # ask_again never changes what runs (BR12.5)
         args, digest = _validated(action, raw)
         kind = self.gate.effective_kind(action.tool, args)
         if kind is ActionKind.READ:
@@ -945,15 +949,21 @@ class Broker:
             raise ToolFailure(refusal.code, refusal.message)
         gateway = await self._open_gateway(stored)
         if decl.marks_read_option:
-            return await self._read_and_mark(connection, action, gateway, args, digest)
+            return await self._read_and_mark(connection, action, gateway, args, digest, ask_again)
         if kind is ActionKind.MARK:
-            return await self._mark(connection, action, gateway, args, digest)
-        if self.writes.is_full:
-            raise ToolFailure("telegram_error", MESSAGES["line_full"])
-        starts = action.starts_transfer is not None and action.starts_transfer(args)
-        if starts and self.transfers.is_full:  # BR28.1: refused before the approval is used
-            raise ToolFailure("telegram_error", QUEUE_FULL_MESSAGE)
-        approval = self._consume(action.tool, digest)  # used here: the write enters the line
+            return await self._mark(connection, action, gateway, args, digest, ask_again)
+        remembered = self._refuse_remembered(connection, action.tool, digest, ask_again)
+        if remembered is not None:
+            raise ToolFailure(remembered.code, remembered.message)
+        self._check_room(action, args)
+        fields = await self._describe(action, gateway, args, self._arrival(connection))
+        await self._ask_person(connection, action.tool, digest, fields)
+        approval = self._use(action.tool, digest)  # used here: the write enters the line
+        try:
+            self._check_room(action, args)  # the line may have filled while the dialog was open
+        except ToolFailure as failure:
+            failure.approval = approval
+            raise
         label = connection.label
         try:
             data = await self._queue_write(
@@ -966,18 +976,14 @@ class Broker:
             raise
         return data, approval
 
-    def _consume(self, tool: str, digest: str) -> PendingApproval:
-        """The confirmed approval, or why there is none: a remembered Deny or timeout is told
-        as such (BR12.4); otherwise the action needs confirmation."""
-        approval = self.gate.consume(tool, digest)
-        if approval is not None:
-            return approval
-        remembered = self.gate.recent_outcome(digest)
-        if remembered is not None and remembered.outcome is not None:
-            refusal = self.gate.lookup(tool, digest)
-            if isinstance(refusal, Refuse):
-                raise ToolFailure(refusal.code, refusal.message)
-        raise ToolFailure.fixed("needs_confirmation")
+    def _check_room(self, action: ConsentAction, args: dict[str, Any]) -> None:
+        """Room in the write line, and in the transfer queue for a call that starts a transfer
+        (BR28.1). Checked before the person is asked, and again after an Allow."""
+        if self.writes.is_full:
+            raise ToolFailure("telegram_error", MESSAGES["line_full"])
+        starts = action.starts_transfer is not None and action.starts_transfer(args)
+        if starts and self.transfers.is_full:
+            raise ToolFailure("telegram_error", QUEUE_FULL_MESSAGE)
 
     async def _run_read(
         self,
@@ -1038,11 +1044,12 @@ class Broker:
         run: Callable[[], Awaitable[Any]],
     ) -> Any:
         """Run one write from the write line. Its approval is already used, so whatever
-        happens from here on, it is never sent again."""
+        happens from here on, it is never sent again. Its 40 s to start count from now, after
+        the person's Allow, not from when the call arrived."""
         item = WriteItem(
             tool=approval.tool,
             approval_id=approval.id,
-            arrived_at=self._arrival(connection),
+            arrived_at=self._clock(),
             is_open=connection.is_open,
             run=run,
         )
@@ -1084,25 +1091,26 @@ class Broker:
         gateway: TelegramGateway,
         args: dict[str, Any],
         digest: str,
+        ask_again: bool,
     ) -> tuple[Any, PendingApproval | None]:
-        """BR13.3, BR13.6: mark up to what was counted; with no approval, check again and
-        never mark what is unread."""
-        chat_id, topic_id = int(args["chat"]), args.get("topic_id")
-        if self.writes.is_full:  # refused before the approval is used, so it stays confirmed
+        """BR13.2, BR13.3, BR13.6: with nothing unread, nothing to ask; otherwise one dialog
+        names the chat and the count, and an Allow marks only up to what was counted."""
+        chat, topic_id = await self._mark_target(connection, gateway, args)
+        remembered = self._refuse_remembered(connection, action.tool, digest, ask_again)
+        if remembered is not None:
+            raise ToolFailure(remembered.code, remembered.message)
+        state = await self._unread(gateway, chat.id, topic_id)
+        if not state.unread:
+            return {"chat_id": chat.id, "topic_id": topic_id, "marked": 0, "up_to": None}, None
+        if self.writes.is_full:
             raise ToolFailure("telegram_error", MESSAGES["line_full"])
-        try:
-            approval = self._consume(action.tool, digest)
-        except ToolFailure as failure:
-            if failure.code != "needs_confirmation":
-                raise
-            state = await self._unread(gateway, chat_id, topic_id, bounded=True)
-            if state.unread:
-                raise
-            return {"chat_id": chat_id, "topic_id": topic_id, "marked": 0, "up_to": None}, None
+        fields = _mark_fields(action.tool, chat, topic_id, state)
+        await self._ask_person(connection, action.tool, digest, fields, mark_upto=state.newest_id)
+        approval = self._use(action.tool, digest)
         upto = approval.mark_upto or 0
         try:
             await self._mark_read(
-                connection, gateway, approval, approval.chat_id or chat_id, upto, approval.topic_id
+                connection, gateway, approval, approval.chat_id or chat.id, upto, topic_id
             )
         except ToolFailure as failure:
             failure.approval = approval
@@ -1122,25 +1130,33 @@ class Broker:
         gateway: TelegramGateway,
         args: dict[str, Any],
         digest: str,
+        ask_again: bool,
     ) -> tuple[Any, PendingApproval | None]:
         """The read tool asked to mark (BR13.3, BR13.7): the messages are always returned when
-        the read runs; the chat is marked only with a confirmed approval, and never past the
-        newest message returned or the newest one counted."""
+        the read runs. With unread messages the person is asked first; the chat is marked only
+        after an Allow, and never past the newest message returned or the newest one counted.
+        Any other answer still returns the messages, unmarked, with the reason."""
         if not connection.is_claude_code:
             data = await self._run_read(connection, action, gateway, args)
             return _with_mark(data, MARK_NOTES["client"]), None
-        approval = self.gate.consume(action.tool, digest)
-        if approval is None:
-            remembered = self.gate.recent_outcome(digest)
-            if remembered is not None and remembered.outcome is not None:
-                data = await self._run_read(connection, action, gateway, args)
-                return _with_mark(data, MARK_NOTES[remembered.outcome]), None
-            topic_id = args.get("topic_id")
-            state = await self._unread(gateway, int(args["chat"]), topic_id, bounded=True)
-            if state.unread:
-                raise ToolFailure.fixed("needs_confirmation")
+        chat, topic_id = await self._mark_target(connection, gateway, args)
+        refused = self._refuse_remembered(connection, action.tool, digest, ask_again)
+        if refused is not None:
+            data = await self._run_read(connection, action, gateway, args)
+            return _with_mark(data, self._mark_note(digest, refused.message)), None
+        state = await self._unread(gateway, chat.id, topic_id)
+        if not state.unread:
             data = await self._run_read(connection, action, gateway, args)
             return _with_mark(data, None), None
+        fields = _mark_fields(action.tool, chat, topic_id, state)
+        try:
+            await self._ask_person(
+                connection, action.tool, digest, fields, mark_upto=state.newest_id
+            )
+        except ToolFailure as failure:
+            data = await self._run_read(connection, action, gateway, args)
+            return _with_mark(data, self._mark_note(digest, failure.message)), None
+        approval = self._use(action.tool, digest)
         data = await self._run_read(connection, action, gateway, args)
         newest = action.newest_returned(data) if action.newest_returned is not None else None
         if newest is None:
@@ -1153,6 +1169,13 @@ class Broker:
         except ToolFailure as failure:
             return _with_mark(data, f"not marked: {failure.message}"), approval
         return _with_mark(data, None, marked=True), approval
+
+    def _mark_note(self, digest: str, message: str) -> str:
+        """Why a read was returned unmarked: the remembered answer, or the refusal."""
+        remembered = self.gate.recent_outcome(digest)
+        if remembered is not None and remembered.outcome is not None:
+            return MARK_NOTES[remembered.outcome]
+        return f"not marked: {message}"
 
     async def _mark_read(
         self,
@@ -1320,6 +1343,7 @@ class Broker:
             return ToolFailure.fixed("no_session").as_result()
         self._logging_out = True
         try:
+            self.confirmations.drop_all()  # every open dialog closes and nothing it held runs
             await self.transfers.close()  # BR28.9: a logout ends every transfer
             await self.writes.wait_idle()
             self.gate.drop_open()
@@ -1382,29 +1406,10 @@ class Broker:
         self._log_entry(connection.label, "result", "logout", result, content=ended.account)
 
     def sweep_expired(self) -> None:
-        """Expire approvals that are due and log each one: an unanswered question as a
-        timed_out decision, an Allow not used in 60 s as a timed_out result (BR3.7, BR12)."""
-        for approval, previous in self.gate.sweep():
-            if previous is ApprovalStatus.PENDING:
-                self._log_entry(
-                    "broker",
-                    "decision",
-                    approval.tool,
-                    "timed_out",
-                    approval_id=approval.id,
-                    chat_id=approval.chat_id,
-                    decision="timed_out",
-                )
-            else:
-                self._log_entry(
-                    "broker",
-                    "result",
-                    approval.tool,
-                    "timed_out",
-                    approval_id=approval.id,
-                    chat_id=approval.chat_id,
-                    content=UNUSED_CONTENT,
-                )
+        """Forget answered approvals and outcomes whose windows are over (BR12.6). A dialog's
+        own time limit (the confirmation queue) times out an unanswered one, and its outcome
+        is logged by the call that waited for it."""
+        self.gate.sweep()
 
     def stop_if_idle(self) -> None:
         """Stop after ten minutes with no request, never while one runs or while a transfer is
@@ -1633,19 +1638,24 @@ def _with_mark(data: Any, note: str | None, *, marked: bool = False) -> dict[str
     return result
 
 
-def _refusal(code: str, message: str, retry_after: int | None = None) -> dict[str, Any]:
-    refusal: dict[str, Any] = {"decision": "refuse", "code": code, "message": message}
-    if retry_after is not None:
-        refusal["retry_after"] = retry_after
-    return refusal
-
-
 def _failure_for(method: str) -> Any:
-    if method == "approval.check":
-        return _refusal("telegram_error", "The confirmation check failed; nothing was prepared.")
-    if method == "approval.answer":
-        return {"outcome": "unknown"}
     return ToolFailure("telegram_error", "The request failed inside the broker.").as_result()
+
+
+def _declined(outcome: Outcome) -> ToolFailure:
+    """What Claude is told after a Deny, a Deny all or a dialog left unanswered."""
+    if outcome == "timed_out":
+        return ToolFailure("timed_out", TIMED_OUT_MESSAGE)
+    if outcome == "declined_all":
+        return ToolFailure("declined", DECLINED_ALL_MESSAGE)
+    return ToolFailure("declined", DECLINED_MESSAGE)
+
+
+def _mark_fields(
+    tool: str, chat: ChatRef, topic_id: int | None, state: UnreadState
+) -> PromptFields:
+    topic = TopicRef(topic_id, state.topic_title or "") if topic_id is not None else None
+    return PromptFields(action="mark", tool=tool, chat=chat, unread=state.unread, topic=topic)
 
 
 def _peek(raw: object) -> tuple[int | None, str | None]:
@@ -1662,12 +1672,6 @@ def _peek(raw: object) -> tuple[int | None, str | None]:
         if isinstance(value, str):
             return chat_id, value
     return chat_id, None
-
-
-def _text_list(value: object) -> list[str] | None:
-    if isinstance(value, list) and all(isinstance(item, str) for item in value):
-        return [str(item) for item in value]
-    return None
 
 
 def _text_or_none(value: object) -> str | None:
@@ -1696,12 +1700,27 @@ def _require_private_modes(paths: FixedPaths) -> None:
             raise BrokerStartError(f"{path.name} has mode {actual:o}, not {mode:o}")
 
 
+def _fake_test_run(paths: FixedPaths) -> bool:
+    """A test run on the fake gateway: asked for, and the resolved home folder is temporary."""
+    return os.environ.get(FAKE_GATEWAY_ENV) == "1" and os.path.realpath(paths.home).startswith(
+        "/private/tmp/"
+    )
+
+
+def default_dialog(paths: FixedPaths) -> ConfirmationDialog:
+    """The real dialog window. Only in a test run on the fake gateway, which never reaches
+    Telegram, may a test script stand in for the window helper: a stand-in dialog can never
+    allow a real write."""
+    script = os.environ.get(TEST_DIALOG_ENV)
+    if script and _fake_test_run(paths):
+        return WindowDialog([sys.executable, script])
+    return WindowDialog()
+
+
 def default_gateway_factory(paths: FixedPaths) -> GatewayFactory:
     """The real gateway, or, only for a test run whose home folder is under /tmp, a fake one
     described by ``fake-gateway.json`` in that home folder."""
-    if os.environ.get(FAKE_GATEWAY_ENV) == "1" and os.path.realpath(paths.home).startswith(
-        "/private/tmp/"  # test runs only: the resolved home must be a temporary folder
-    ):
+    if _fake_test_run(paths):
         from telegram_mcp.gateway.fake import FAKE_CONFIG_NAME, FakeGateway
 
         fake = FakeGateway.from_file(paths.home / FAKE_CONFIG_NAME)

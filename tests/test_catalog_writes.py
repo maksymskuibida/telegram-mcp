@@ -1,10 +1,11 @@
 """The 15 U4 write tools through the broker, written before the code (team Testing Posture).
 
-Covers BR23.1 to BR23.8, BR21.4, BR20.4 and NFR2.1, NFR2.5, NFR2.6 and NFR3.1: a first call never
-runs, each question is U2's question built from the fields BR23.1 lists, an Allow runs exactly
-what the question showed (also when Telegram's titles and texts changed in between), a failing
-read prepares nothing, the per-tool checks refuse before any question, and ask_again never
-changes what is approved."""
+Covers BR23.1 to BR23.8, BR21.4, BR20.4 and NFR2.1, NFR2.5, NFR2.6 and NFR3.1, and FR1.1 and
+FR1.3 for the dialog: every call shows the broker's dialog and runs nothing without an Allow,
+each confirmation is U2's question built from the fields BR23.1 lists, an Allow runs exactly
+what the dialog showed (also when Telegram's titles and texts changed while it was open), a
+failing read prepares nothing, the per-tool checks refuse before any dialog, and ask_again
+never changes what is approved."""
 
 from __future__ import annotations
 
@@ -21,16 +22,17 @@ from support.catalog import (
     MINE,
     TEAM_PINNED,
     WRITE_CALLS,
+    Person,
     answer,
     call,
     check,
-    confirm,
     confirmed_run,
     finished,
     put_file,
     question_text,
     write_calls,
 )
+from support.dialogs import FakeDialog
 from support.rpc import RawClient
 from support.samples import ALICE, FAMILY, FORUM, TEAM
 from telegram_mcp.broker.server import Broker
@@ -136,33 +138,38 @@ TOOLS = [entry[0] for entry in WRITES]
 
 
 @pytest.mark.parametrize(("tool", "args", "question", "write"), WRITES, ids=TOOLS)
-async def test_a_first_call_never_runs(
+async def test_every_write_shows_the_dialog_and_runs_nothing_on_deny(
     claude: RawClient,
     world: FakeGateway,
+    dialog: FakeDialog,
     tool: str,
     args: dict[str, Any],
     question: str,
     write: Any,
 ) -> None:
+    # FR1.1: any write the catalogue declares gets the dialog; the stand-in answers Deny.
     refused = await call(claude, tool, args)
     assert refused["ok"] is False
-    assert refused["error"]["code"] == "needs_confirmation"
+    assert refused["error"]["code"] == "declined"
+    assert [shown.title for shown in dialog.opened] == [question.split("\n", 1)[0]]
     assert write_calls(world, WRITE_CALLS) == []
 
 
 @pytest.mark.parametrize(("tool", "args", "question", "write"), WRITES, ids=TOOLS)
-async def test_the_check_asks_the_exact_question(
-    approval_hook: RawClient, tool: str, args: dict[str, Any], question: str, write: Any
+async def test_the_dialog_shows_the_exact_question(
+    person: Person, tool: str, args: dict[str, Any], question: str, write: Any
 ) -> None:
-    asked = await check(approval_hook, tool, args)
+    asked = await check(person, tool, args)
     assert asked["decision"] == "ask", asked
     assert question_text(asked) == question
-    assert asked["options"] == ["Allow", "Deny"]
+    title, _, body = question.partition("\n")
+    assert asked["dialog"].title == title
+    assert "\n".join(asked["dialog"].content.lines) == body
 
 
 @pytest.mark.parametrize(("tool", "args", "question", "write"), WRITES, ids=TOOLS)
 async def test_an_allow_runs_exactly_what_was_asked_once(
-    approval_hook: RawClient,
+    person: Person,
     claude: RawClient,
     world: FakeGateway,
     tool: str,
@@ -170,25 +177,28 @@ async def test_an_allow_runs_exactly_what_was_asked_once(
     question: str,
     write: tuple[str, dict[str, Any]],
 ) -> None:
-    done = await confirmed_run(approval_hook, claude, tool, args)
+    done = await confirmed_run(person, claude, tool, args)
     assert done["ok"] is True, done
     assert write_calls(world, WRITE_CALLS) == [write]
+    # The same call again needs its own Allow: a new dialog the stand-in denies, or a refusal
+    # before one (an edit to the text the message now has, a chat already left).
     again = await call(claude, tool, args)
-    assert again["error"]["code"] == "needs_confirmation"
+    assert again["ok"] is False
+    assert again["error"]["code"] in ("declined", "invalid_arguments", "not_found")
     assert len(write_calls(world, WRITE_CALLS)) == 1
     assert world.read_acknowledgements() == []
 
 
 async def test_the_admin_question_names_the_user_and_the_changed_rights(
-    approval_hook: RawClient, claude: RawClient, world: FakeGateway
+    person: Person, claude: RawClient, world: FakeGateway
 ) -> None:
     args = {"chat": TEAM.id, "user": CAROL, "rights": {"pin_messages": True}}
-    asked = await check(approval_hook, "tg_admins_set", args)
+    asked = await check(person, "tg_admins_set", args)
     text = question_text(asked)
     assert text.startswith(f"Change the admin rights of «Carol» (id {CAROL}) in {T}?\n")
     assert "pin_messages: on (changes)" in text.splitlines()
     assert "add_admins: off" in text.splitlines()
-    assert await answer(approval_hook, asked) == "confirmed"
+    assert await answer(person, asked) == "confirmed"
     done = await call(claude, "tg_admins_set", args)
     assert done["ok"] is True
     ((name, sent),) = write_calls(world, WRITE_CALLS)
@@ -199,37 +209,38 @@ async def test_the_admin_question_names_the_user_and_the_changed_rights(
 
 
 async def test_the_admin_question_shows_the_current_rights(
-    approval_hook: RawClient,
+    person: Person,
 ) -> None:
     args = {"chat": TEAM.id, "user": BOB, "rights": {"pin_messages": True}}
-    text = question_text(await check(approval_hook, "tg_admins_set", args))
+    text = question_text(await check(person, "tg_admins_set", args))
     assert "pin_messages: on" in text.splitlines()
     assert "invite_users: off (changes)" in text.splitlines()
 
 
 async def test_a_join_by_invite_link_names_the_link(
-    approval_hook: RawClient, claude: RawClient, world: FakeGateway
+    person: Person, claude: RawClient, world: FakeGateway
 ) -> None:
     world.invite_targets["AbCdEf"] = CLUB.id
     args = {"link_or_username": "https://t.me/+AbCdEf"}
-    asked = await check(approval_hook, "tg_chats_join", args)
-    assert question_text(asked) == "Join the chat at https://t.me/+AbCdEf?"
-    await confirm(approval_hook, "tg_chats_join", args)
+    asked = await check(person, "tg_chats_join", args)
+    assert asked["dialog"].title == "Join the chat at https://t.me/+AbCdEf?"
+    assert question_text(asked) == "Join the chat at https://t.me/+…?"  # the log never holds it
+    await answer(person, asked)
     done = await call(claude, "tg_chats_join", args)
     assert done["ok"] is True
     assert write_calls(world, {"join"}) == [("join", {"username": None, "invite_hash": "AbCdEf"})]
 
 
 async def test_a_file_send_shows_the_resolved_file_and_sends_it(
-    approval_hook: RawClient, claude: RawClient, world: FakeGateway, paths: FixedPaths
+    person: Person, claude: RawClient, world: FakeGateway, paths: FixedPaths
 ) -> None:
     path = put_file(paths, "report.pdf", b"report")
     args = {"chat": ALICE.id, "path": str(path), "caption": "Q3"}
-    asked = await check(approval_hook, "tg_files_send", args)
+    asked = await check(person, "tg_files_send", args)
     assert question_text(asked) == (
         f"Send this file to {A}?\nFile: {path}\nName: report.pdf, 0.0 KB (6 bytes)\nQ3"
     )
-    await confirm(approval_hook, "tg_files_send", args)
+    await answer(person, asked)
     done = await call(claude, "tg_files_send", args)
     assert done["ok"] is True, done
     assert (done["data"]["direction"], done["data"]["path"]) == ("upload", str(path))
@@ -243,13 +254,14 @@ async def test_a_file_send_shows_the_resolved_file_and_sends_it(
 
 
 async def test_an_edit_sends_the_approved_text_after_telegram_changed(
-    approval_hook: RawClient, claude: RawClient, world: FakeGateway
+    person: Person, claude: RawClient, world: FakeGateway
 ) -> None:
     args = {"chat": ALICE.id, "message_id": MINE, "text": "fixed text"}
-    await confirm(approval_hook, "tg_messages_edit", args)
-    world.chats[0] = ChatRef(id=ALICE.id, name="Mallory", type="user")
+    asked = await check(person, "tg_messages_edit", args)
+    world.chats[0] = ChatRef(id=ALICE.id, name="Mallory", type="user")  # while the dialog is open
     await world.edit(ALICE.id, MINE, "changed meanwhile")
     world.calls.clear()
+    await answer(person, asked)
     done = await call(claude, "tg_messages_edit", args)
     assert done["ok"] is True
     assert write_calls(world, WRITE_CALLS) == [
@@ -258,12 +270,13 @@ async def test_an_edit_sends_the_approved_text_after_telegram_changed(
 
 
 async def test_a_forward_runs_against_the_approved_chats_by_id(
-    approval_hook: RawClient, claude: RawClient, world: FakeGateway
+    person: Person, claude: RawClient, world: FakeGateway
 ) -> None:
     args = {"from_chat": ALICE.id, "message_ids": [FIRST], "to_chat": FAMILY.id}
-    await confirm(approval_hook, "tg_messages_forward", args)
+    asked = await check(person, "tg_messages_forward", args)
     world.chats = [ChatRef(id=c.id, name="renamed", type=c.type) for c in world.chats]
     world.calls.clear()
+    await answer(person, asked)
     done = await call(claude, "tg_messages_forward", args)
     assert done["ok"] is True
     # No new lookup at run time: only the broker's session check and the forward itself.
@@ -300,7 +313,7 @@ DESCRIBER_READS: list[tuple[str, dict[str, Any], str]] = [
     ("tool", "args", "read"), DESCRIBER_READS, ids=[e[0] for e in DESCRIBER_READS]
 )
 async def test_a_failing_read_refuses_and_prepares_nothing(
-    approval_hook: RawClient,
+    person: Person,
     broker: Broker,
     world: FakeGateway,
     paths: FixedPaths,
@@ -310,7 +323,7 @@ async def test_a_failing_read_refuses_and_prepares_nothing(
 ) -> None:
     put_file(paths, "report.pdf")
     world.script(read, error=GatewayTimeout(), times=None)
-    refused = await check(approval_hook, tool, args)
+    refused = await check(person, tool, args)
     assert refused["decision"] == "refuse", refused
     assert refused["code"] == "telegram_timeout"
     assert broker.gate.open_count() == 0
@@ -409,46 +422,44 @@ REFUSED: list[tuple[str, dict[str, Any], str]] = [
 
 @pytest.mark.parametrize(("tool", "args", "code"), REFUSED, ids=[e[0] for e in REFUSED])
 async def test_per_tool_checks_refuse_before_any_question(
-    approval_hook: RawClient,
+    person: Person,
     broker: Broker,
     tool: str,
     args: dict[str, Any],
     code: str,
 ) -> None:
-    refused = await check(approval_hook, tool, args)
+    refused = await check(person, tool, args)
     assert refused["decision"] == "refuse", refused
     assert refused["code"] == code, refused
     assert broker.gate.open_count() == 0
 
 
 async def test_ask_again_is_accepted_and_does_not_change_the_digest(
-    approval_hook: RawClient, claude: RawClient, world: FakeGateway
+    person: Person, claude: RawClient, world: FakeGateway
 ) -> None:
     args = {"chat": FAMILY.id}
-    asked = await check(approval_hook, "tg_chats_leave", {**args, "ask_again": True})
+    asked = await check(person, "tg_chats_leave", {**args, "ask_again": True})
     assert asked["decision"] == "ask"
-    again = await check(approval_hook, "tg_chats_leave", args)
-    assert again["approval_id"] == asked["approval_id"]
-    await answer(approval_hook, asked)
+    again = await check(person, "tg_chats_leave", args)  # the same call, already being asked
+    assert (again["decision"], again["code"]) == ("refuse", "telegram_error")
+    await answer(person, asked)
     done = await call(claude, "tg_chats_leave", {**args, "ask_again": True})
     assert done["ok"] is True
     assert write_calls(world, {"leave"}) == [("leave", {"chat_id": FAMILY.id})]
 
 
-async def test_every_write_result_names_what_changed(
-    approval_hook: RawClient, claude: RawClient
-) -> None:
+async def test_every_write_result_names_what_changed(person: Person, claude: RawClient) -> None:
     created = await confirmed_run(
-        approval_hook, claude, "tg_invites_create", {"chat": FAMILY.id, "expire_seconds": 3600}
+        person, claude, "tg_invites_create", {"chat": FAMILY.id, "expire_seconds": 3600}
     )
     assert created["data"]["link"].startswith("https://t.me/+")
     assert created["data"]["chat_id"] == FAMILY.id
     topic = await confirmed_run(
-        approval_hook, claude, "tg_topics_create", {"chat": FORUM.id, "title": "New"}
+        person, claude, "tg_topics_create", {"chat": FORUM.id, "title": "New"}
     )
     assert topic["data"] == {"chat_id": FORUM.id, "topic_id": 10, "title": "New"}
     deleted = await confirmed_run(
-        approval_hook,
+        person,
         claude,
         "tg_messages_delete",
         {"chat": ALICE.id, "message_ids": [FIRST], "for_everyone": True},
@@ -457,22 +468,22 @@ async def test_every_write_result_names_what_changed(
 
 
 async def test_a_photo_change_shows_and_uploads_the_admitted_file(
-    approval_hook: RawClient, claude: RawClient, world: FakeGateway, paths: FixedPaths
+    person: Person, claude: RawClient, world: FakeGateway, paths: FixedPaths
 ) -> None:
     photo = put_file(paths, "me.jpg", b"jpeg bytes")
     profile_args = {"first_name": "Maks", "photo_path": "me.jpg"}
-    asked = await check(approval_hook, "tg_profile_edit", profile_args)
+    asked = await check(person, "tg_profile_edit", profile_args)
     assert question_text(asked) == (
         "Change your own profile?\nfirst_name: Test Person → Maks\n"
         f"File: {photo}\nName: me.jpg, 0.0 KB (10 bytes)"
     )
-    await answer(approval_hook, asked)
+    await answer(person, asked)
     done = await call(claude, "tg_profile_edit", profile_args)
     assert done["data"]["changed"] == ["first_name"]
     assert (await finished(claude, done))["result"] == {"changed": ["photo"]}
     assert world.profile_photos == [b"jpeg bytes"]
     chat_args = {"chat": FAMILY.id, "photo_path": str(photo)}
-    edited = await confirmed_run(approval_hook, claude, "tg_chats_edit", chat_args)
+    edited = await confirmed_run(person, claude, "tg_chats_edit", chat_args)
     assert edited["data"]["changed"] == []
     assert set(edited["data"]) == {"chat_id", "changed", "photo_transfer_id"}
     assert (await finished(claude, edited))["result"] == {
@@ -491,7 +502,7 @@ async def test_a_photo_change_shows_and_uploads_the_admitted_file(
     ],
 )
 async def test_a_photo_change_with_no_file_record_changes_nothing(
-    approval_hook: RawClient,
+    person: Person,
     claude: RawClient,
     broker: Broker,
     world: FakeGateway,
@@ -500,9 +511,10 @@ async def test_a_photo_change_with_no_file_record_changes_nothing(
     args: dict[str, Any],
 ) -> None:
     put_file(paths, "me.jpg", b"jpeg bytes")
-    await confirm(approval_hook, tool, args)
+    asked = await check(person, tool, args)
     assert broker.registry.files is not None
-    broker.registry.files.clear()
+    broker.registry.files.clear()  # while the dialog is open
+    await answer(person, asked)
     done = await call(claude, tool, args)
     assert done["error"]["code"] == "not_allowed"
     assert "were changed" not in done["error"]["message"]
@@ -527,7 +539,7 @@ async def test_a_photo_change_with_no_file_record_changes_nothing(
     ],
 )
 async def test_a_photo_that_cannot_start_after_other_fields_changed_names_those_fields(
-    approval_hook: RawClient,
+    person: Person,
     claude: RawClient,
     broker: Broker,
     world: FakeGateway,
@@ -538,9 +550,10 @@ async def test_a_photo_that_cannot_start_after_other_fields_changed_names_those_
     fields: str,
 ) -> None:
     put_file(paths, "me.jpg", b"jpeg bytes")
-    await confirm(approval_hook, tool, args)
+    asked = await check(person, tool, args)
     assert broker.registry.files is not None
     broker.registry.files.clear()  # the photo can no longer start
+    await answer(person, asked)
     done = await call(claude, tool, args)
     assert done["error"]["code"] == "not_allowed"
     message = done["error"]["message"]
